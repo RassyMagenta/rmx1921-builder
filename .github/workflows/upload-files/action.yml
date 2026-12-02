@@ -3,18 +3,38 @@ name: 'Upload files.'
 runs:
   using: 'composite'
   steps:
-      - name: Upload Build Artifacts For AnyKernel3
-        if: env.PACK_METHOD == 'AnyKernel3'
-        uses: actions/upload-artifact@v7
-        with:
-          path: |
-            device_kernel/${{ env.PACK_NAME }}
-          archive: false
+    - name: Upload Build Artifacts For AnyKernel3
+      if: env.PACK_METHOD == 'AnyKernel3'
+      uses: actions/upload-artifact@v7
+      with:
+        path: |
+          device_kernel/${{ env.PACK_NAME }}
+        archive: false
 
-      - name: Upload Build Artifacts For Boot Image
-        if: env.PACK_METHOD == 'MKBOOTIMG'
-        uses: actions/upload-artifact@v7
-        with:
-          path: |
-            ${{ env.PACK_NAME }}
-          archive: false
+    - name: Upload Build Artifacts For Boot Image
+      if: env.PACK_METHOD == 'MKBOOTIMG'
+      uses: actions/upload-artifact@v7
+      with:
+        path: |
+          ${{ env.PACK_NAME }}
+        archive: false
+
+    - name: Upload to GitHub Release
+      if: env.UPLOAD_RELEASE == 'true'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        if [ "$PACK_METHOD" = "AnyKernel3" ]; then
+          FILE="device_kernel/$PACK_NAME"
+        else
+          FILE="$PACK_NAME"
+        fi
+
+        TAG="${KERNEL_BRANCH}-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
+
+        gh release create "$TAG" "$FILE" \
+          --repo "$GITHUB_REPOSITORY" \
+          --target "$GITHUB_SHA" \
+          --title "$DEVICE_NAME ($DEVICE_CODENAME) #$GITHUB_RUN_NUMBER" \
+          --notes "Kernel branch: $KERNEL_BRANCH"
