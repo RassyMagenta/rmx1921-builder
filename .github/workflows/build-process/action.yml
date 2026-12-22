@@ -168,6 +168,32 @@ runs:
             false
           fi
 
+      - name: Sign kernel modules (only if the kernel enforces signatures)
+        shell: bash
+        run: |
+          cd $GITHUB_WORKSPACE/device_kernel
+
+          # The upload step zips the modules from out/. With CONFIG_MODULE_SIG_FORCE=y the kernel only accepts
+          # modules signed with its own build key, so sign them in place here. Otherwise leave them unsigned
+          # (a signed but modified module is rejected anyway).
+          if ! grep -q '^CONFIG_MODULE_SIG_FORCE=y' out/.config; then
+            echo "[+] CONFIG_MODULE_SIG_FORCE is not set, modules stay unsigned."
+            exit 0
+          fi
+
+          HASH=$(sed -n 's/^CONFIG_MODULE_SIG_HASH="\(.*\)"/\1/p' out/.config)
+          HASH=${HASH:-sha512}
+          PEM=out/certs/signing_key.pem
+          X509=out/certs/signing_key.x509
+          [ -f "$X509" ] || { openssl x509 -in "$PEM" -outform DER -out /tmp/signing_key.x509 && X509=/tmp/signing_key.x509; }
+
+          COUNT=0
+          while IFS= read -r -d '' ko; do
+            out/scripts/sign-file "$HASH" "$PEM" "$X509" "$ko"
+            COUNT=$((COUNT + 1))
+          done < <(find out -name '*.ko' -not -path '*/certs/*' -not -path 'out/scripts/*' -not -path 'out/tools/*' -print0)
+          echo "[+] $COUNT module(s) signed with this build's key ($HASH)."
+
       - name: Generate DTBO
         if: env.HAVE_NO_DTBO == 'true' && env.HAVE_NO_DTBO_TOOL == 'true'
         shell: bash

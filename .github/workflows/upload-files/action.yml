@@ -33,7 +33,32 @@ runs:
 
         TAG="${KERNEL_BRANCH}-${GITHUB_RUN_NUMBER}-${GITHUB_RUN_ATTEMPT}"
 
-        gh release create "$TAG" "$FILE" \
+        # kernel modules (.ko) built in this tree, same paths as in out/
+        OUT_DIR="device_kernel/out"
+        STAGE_DIR="device_kernel/modules_zip_stage"
+        MODULES_ZIP="device_kernel/modules.zip"
+
+        rm -rf "$STAGE_DIR" "$MODULES_ZIP"
+        mkdir -p "$STAGE_DIR"
+
+        COPIED_KO=0
+        while IFS= read -r -d '' src_ko; do
+          rel_ko="${src_ko#"$OUT_DIR"/}"
+          mkdir -p "$STAGE_DIR/$(dirname "$rel_ko")"
+          cp -f "$src_ko" "$STAGE_DIR/$rel_ko"
+          COPIED_KO=$((COPIED_KO + 1))
+        done < <(find "$OUT_DIR" -name '*.ko' -not -path '*/certs/*' -not -path '*/out/scripts/*' -not -path '*/out/tools/*' -print0 2>/dev/null)
+
+        EXTRA_ASSETS=()
+        if [ "$COPIED_KO" -gt 0 ]; then
+          (
+            cd "$STAGE_DIR"
+            zip -rq "$OLDPWD/$MODULES_ZIP" .
+          )
+          EXTRA_ASSETS+=("$MODULES_ZIP")
+        fi
+
+        gh release create "$TAG" "$FILE" "${EXTRA_ASSETS[@]}" \
           --repo "$GITHUB_REPOSITORY" \
           --target "$GITHUB_SHA" \
           --title "$DEVICE_NAME ($DEVICE_CODENAME) #$GITHUB_RUN_NUMBER" \
