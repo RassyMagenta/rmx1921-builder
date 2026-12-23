@@ -1,0 +1,78 @@
+name: OrangeFox RMX1921
+run-name: "OrangeFox ${{ inputs.branch }} #${{ github.run_number }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch: { description: Branch OrangeFox, type: choice, required: true, default: '12.1', options: ['14.1', '12.1', '11.0'] }
+      tree: { description: Device tree, required: true, default: 'https://github.com/RassyMagenta/recovery_xt' }
+      tree_branch: { description: Branch device tree, required: true, default: rmx1921 }
+      device_path: { description: Path device, required: true, default: device/realme/rmx1921 }
+      device: { description: Codename, required: true, default: rmx1921 }
+      target: { description: Target build, type: choice, required: true, default: recovery, options: [boot, recovery, vendorboot] }
+      ldcheck: { description: Blob yang dicek, required: true, default: system/bin/qseecomd }
+      tar: { description: Buat .tar (Samsung), type: boolean, default: false }
+      installer: { description: Sertakan installer zip, type: boolean, default: true }
+
+env:
+  BRANCH: ${{ inputs.branch }}
+  TREE: ${{ inputs.tree }}
+  TREE_BRANCH: ${{ inputs.tree_branch }}
+  DEVICE_PATH: ${{ inputs.device_path }}
+  DEVICE: ${{ inputs.device }}
+  TARGET: ${{ inputs.target }}
+  BLOB: ${{ inputs.ldcheck }}
+  MAKE_TAR: ${{ inputs.tar }}
+  INSTALLER: ${{ inputs.installer }}
+
+jobs:
+  build:
+    name: 1. Build recovery
+    if: github.event.repository.owner.id == github.event.sender.id
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: rokibhasansagar/slimhub_actions@main
+      - uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 24
+      - name: Siapkan environment
+        run: |
+          git clone --depth=1 https://gitlab.com/OrangeFox/misc/scripts /tmp/ofox-scripts
+          cd /tmp/ofox-scripts && sudo bash setup/android_build_env.sh
+      - name: Sync manifest
+        run: |
+          git config --global user.name github-actions
+          git config --global user.email github-actions@users.noreply.github.com
+          git clone https://gitlab.com/OrangeFox/sync.git /tmp/ofox-sync
+          cd /tmp/ofox-sync && ./orangefox_sync.sh --branch "$BRANCH" --path "$GITHUB_WORKSPACE/fox"
+      - name: Clone device tree
+        run: git clone "$TREE" -b "$TREE_BRANCH" "fox/$DEVICE_PATH"
+      - name: Compile OrangeFox
+        run: bash scripts/recovery-build.sh
+      - name: Siapkan hasil
+        run: bash scripts/recovery-pack.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: recovery
+          path: dist/
+
+  release:
+    name: 2. Release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: recovery
+          path: dist
+      - name: Buat release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "ofox-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" dist/* \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Unofficial OrangeFox $DEVICE $(date +%Y%m%d)" \
+            --notes "OrangeFox $BRANCH, device tree $TREE ($TREE_BRANCH)"

@@ -1,0 +1,95 @@
+name: Kernel RMX1921
+run-name: "Kernel ${{ inputs.variant }} #${{ github.run_number }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: Varian kernel
+        type: choice
+        required: true
+        default: 17KSU-merge
+        options: [17KSU-merge, 17KSU, 17-bpf, 16KSU-merge, 16KSU, clean]
+      release:
+        description: Buat GitHub Release
+        type: boolean
+        default: false
+
+jobs:
+  check:
+    name: 1. Cek sumber
+    runs-on: ubuntu-22.04
+    outputs:
+      branch: ${{ steps.variant.outputs.branch }}
+      fragment: ${{ steps.variant.outputs.fragment }}
+      gendtb: ${{ steps.variant.outputs.gendtb }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Cek konfigurasi varian
+        id: variant
+        run: bash scripts/check.sh "${{ inputs.variant }}"
+
+  build:
+    name: 2. Build
+    needs: check
+    runs-on: ubuntu-22.04
+    env:
+      VARIANT: ${{ inputs.variant }}
+      BRANCH: ${{ needs.check.outputs.branch }}
+      FRAGMENT: ${{ needs.check.outputs.fragment }}
+      GENDTB: ${{ needs.check.outputs.gendtb }}
+      CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_HARDLINK: "true"
+    steps:
+      - uses: actions/checkout@v6
+      - name: Siapkan environment
+        run: bash scripts/setup.sh
+      - name: Ambil source dan toolchain
+        run: bash scripts/fetch.sh
+      - uses: hendrikmuhs/ccache-action@v1.2.22
+        with:
+          key: rmx1921-${{ inputs.variant }}
+          max-size: 2G
+      - name: Compile kernel
+        run: bash scripts/build.sh
+      - name: Packing AnyKernel3
+        run: bash scripts/pack.sh
+      - name: Ringkasan error
+        if: failure()
+        run: bash scripts/report.sh
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: log-${{ inputs.variant }}-${{ github.run_attempt }}
+          path: logs/
+          if-no-files-found: ignore
+      - name: Upload hasil
+        uses: actions/upload-artifact@v7
+        with:
+          name: kernel-${{ inputs.variant }}
+          path: dist/
+
+  release:
+    name: 3. Release
+    needs: [check, build]
+    if: inputs.release
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: kernel-${{ inputs.variant }}
+          path: dist
+      - name: Buat release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VARIANT: ${{ inputs.variant }}
+          BRANCH: ${{ needs.check.outputs.branch }}
+        run: |
+          gh release create "$VARIANT-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" dist/* \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "Realme XT $VARIANT #$GITHUB_RUN_NUMBER" \
+            --notes "Kernel branch: $BRANCH"
