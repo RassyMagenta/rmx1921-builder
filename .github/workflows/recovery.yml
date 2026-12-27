@@ -1,0 +1,157 @@
+name: OrangeFox RMX1921
+run-name: "OrangeFox ${{ inputs.branch }} #${{ github.run_number }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch: { description: Branch OrangeFox, type: choice, required: true, default: '12.1', options: ['14.1', '12.1', '11.0'] }
+      tree: { description: Device tree, required: true, default: 'https://github.com/RassyMagenta/recovery_xt' }
+      tree_branch: { description: Branch device tree, required: true, default: rmx1921 }
+      device_path: { description: Path device, required: true, default: device/realme/rmx1921 }
+      device: { description: Codename, required: true, default: rmx1921 }
+      target: { description: Target build, type: choice, required: true, default: recovery, options: [boot, recovery, vendorboot] }
+      ldcheck: { description: Blob yang dicek, required: true, default: system/bin/qseecomd }
+      tar: { description: Buat .tar (Samsung), type: boolean, default: false }
+      installer: { description: Sertakan installer zip tambahan, type: boolean, default: false }
+      cache:
+        description: "Pakai ccache (hilangkan centang untuk clean build)"
+        type: boolean
+        default: true
+      release: { description: Buat GitHub Release, type: boolean, default: false }
+      release_log: { description: "Release log (build, error, full), juga saat gagal", type: boolean, default: false }
+      lang:
+        description: "Bahasa info log"
+        type: choice
+        default: Indonesia
+        options: [Indonesia, English]
+
+env:
+  LOG_LANG: ${{ inputs.lang }}
+  BRANCH: ${{ inputs.branch }}
+  TREE: ${{ inputs.tree }}
+  TREE_BRANCH: ${{ inputs.tree_branch }}
+  DEVICE_PATH: ${{ inputs.device_path }}
+  DEVICE: ${{ inputs.device }}
+  TARGET: ${{ inputs.target }}
+  BLOB: ${{ inputs.ldcheck }}
+  MAKE_TAR: ${{ inputs.tar }}
+  INSTALLER: ${{ inputs.installer }}
+
+jobs:
+  check:
+    name: 1. Cek sumber
+    if: github.event.repository.owner.id == github.event.sender.id
+    runs-on: ubuntu-latest
+    steps:
+      - name: Cek device tree
+        run: git ls-remote --exit-code --heads "$TREE" "$TREE_BRANCH"
+
+  build:
+    name: 2. Build recovery
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: rokibhasansagar/slimhub_actions@main
+      - uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 24
+      - name: Siapkan environment
+        run: |
+          git clone --depth=1 https://gitlab.com/OrangeFox/misc/scripts /tmp/ofox-scripts
+          cd /tmp/ofox-scripts && sudo bash setup/android_build_env.sh
+      - name: Sync manifest
+        run: |
+          git config --global user.name github-actions
+          git config --global user.email github-actions@users.noreply.github.com
+          git clone https://gitlab.com/OrangeFox/sync.git /tmp/ofox-sync
+          cd /tmp/ofox-sync && ./orangefox_sync.sh --branch "$BRANCH" --path "$GITHUB_WORKSPACE/fox"
+      - name: Clone device tree
+        run: git clone "$TREE" -b "$TREE_BRANCH" "fox/$DEVICE_PATH"
+      - name: Terapkan patch
+        env:
+          SRC: fox
+          PATCH_DIRS: recovery
+          VARIANT: recovery
+        run: |
+          set -o pipefail
+          mkdir -p logs && bash scripts/patch.sh 2>&1 | tee -a logs/full.log
+      - name: Ambil ccache
+        if: inputs.cache
+        uses: actions/cache/restore@v5
+        with:
+          path: .ccache
+          key: ofox-${{ inputs.branch }}-${{ inputs.device }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ofox-${{ inputs.branch }}-${{ inputs.device }}-
+      - name: Compile OrangeFox
+        env:
+          USE_CCACHE: ${{ inputs.cache && '1' || '0' }}
+          CCACHE_EXEC: /usr/bin/ccache
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+        run: |
+          command -v ccache >/dev/null || sudo apt-get install -y ccache
+          ccache -M 5G
+          set -o pipefail
+          mkdir -p logs && bash scripts/recovery-build.sh 2>&1 | tee logs/build.log | tee -a logs/full.log
+      - name: Simpan ccache (juga saat gagal)
+        if: always() && inputs.cache
+        uses: actions/cache/save@v5
+        with:
+          path: .ccache
+          key: ofox-${{ inputs.branch }}-${{ inputs.device }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Packing
+        run: |
+          set -o pipefail
+          { bash scripts/recovery-collect.sh && bash scripts/recovery-pack.sh; } 2>&1 | tee -a logs/full.log
+      - name: Susun log error
+        if: always()
+        env:
+          STATUS: ${{ job.status }}
+          VARIANT: OrangeFox
+        run: bash scripts/report.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: log-recovery
+          path: logs/
+          overwrite: true
+      - uses: actions/upload-artifact@v7
+        with:
+          name: recovery
+          path: dist/
+          overwrite: true
+
+  release:
+    name: 3. Release
+    needs: [check, build]
+    if: >-
+      !cancelled() && needs.check.result == 'success' &&
+      ((inputs.release && needs.build.result == 'success') || inputs.release_log)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Ambil hasil recovery
+        if: inputs.release && needs.build.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: recovery
+          path: dist
+      - name: Ambil log
+        if: inputs.release_log
+        uses: actions/download-artifact@v8
+        with:
+          name: log-recovery
+          path: logs
+      - name: Buat release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ needs.build.result }}
+        run: |
+          mkdir -p dist logs
+          mapfile -t files < <(find dist logs -type f -size +0 \( -path 'dist/*' -o -name '*.log' -o -name rej.zip \))
+          title="Unofficial OrangeFox $DEVICE #$GITHUB_RUN_NUMBER" flags=()
+          if [ "$RESULT" != success ]; then title="[$([ "$LOG_LANG" = English ] && echo FAILED || echo GAGAL)] $title" flags=(--prerelease); fi
+          gh release create "ofox-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" "${files[@]}" "${flags[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$title" --notes "OrangeFox $BRANCH, device tree $TREE ($TREE_BRANCH)"

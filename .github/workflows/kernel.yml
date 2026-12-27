@@ -1,0 +1,167 @@
+name: Kernel RMX1921
+run-name: "Kernel ${{ inputs.branch }} #${{ github.run_number }}"
+
+on:
+  workflow_dispatch:
+    inputs:
+      branch:
+        description: "Branch kernel (susfs, 17KSU, 16KSU, 17-bpf, ...)"
+        type: string
+        required: true
+      fragment:
+        description: "Config tambahan, opsional (petrichor.config / merger.config)"
+        type: string
+        required: false
+        default: petrichor.config
+      dtb:
+        description: Gabungkan DTB qcom ke AnyKernel3
+        type: boolean
+        default: false
+      cache:
+        description: "Pakai ccache (hilangkan centang untuk clean build)"
+        type: boolean
+        default: true
+      lang:
+        description: "Bahasa info log"
+        type: choice
+        default: Indonesia
+        options: [Indonesia, English]
+      release:
+        description: Buat GitHub Release
+        type: boolean
+        default: false
+      ota:
+        description: "Perbarui JSON OTA (perlu centang release)"
+        type: boolean
+        default: false
+      release_log:
+        description: "Release log (build, error, full), juga saat gagal"
+        type: boolean
+        default: false
+
+defaults:
+  run:
+    shell: bash   # pipefail: tee tidak menutupi step yang gagal
+
+env:
+  LOG_LANG: ${{ inputs.lang }}
+
+jobs:
+  check:
+    name: 1. Cek sumber
+    runs-on: ubuntu-22.04
+    env:
+      BRANCH: ${{ inputs.branch }}
+      FRAGMENT: ${{ inputs.fragment }}
+    outputs:
+      name: ${{ steps.cek.outputs.name }}
+    steps:
+      - uses: actions/checkout@v6
+      - name: Cek branch dan config
+        id: cek
+        run: bash scripts/check.sh
+
+  build:
+    name: 2. Build
+    needs: check
+    runs-on: ubuntu-22.04
+    env:
+      VARIANT: ${{ needs.check.outputs.name }}
+      BRANCH: ${{ inputs.branch }}
+      FRAGMENT: ${{ inputs.fragment }}
+      GENDTB: ${{ inputs.dtb }}
+      CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+      CCACHE_NOHASHDIR: "true"
+      CCACHE_HARDLINK: "true"
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+    steps:
+      - uses: actions/checkout@v6
+      - name: Siapkan environment
+        run: mkdir -p logs && bash scripts/setup.sh 2>&1 | tee -a logs/full.log
+      - name: Ambil source dan toolchain
+        run: mkdir -p logs && bash scripts/fetch.sh 2>&1 | tee -a logs/full.log
+      - name: Terapkan patch
+        run: mkdir -p logs && bash scripts/patch.sh 2>&1 | tee -a logs/full.log
+      - name: Ambil ccache
+        if: inputs.cache
+        uses: actions/cache/restore@v5
+        with:
+          path: .ccache
+          key: ccache-${{ needs.check.outputs.name }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: ccache-${{ needs.check.outputs.name }}-
+      - name: Compile kernel
+        env:
+          USE_CACHE: ${{ inputs.cache }}
+        run: mkdir -p logs && bash scripts/build.sh 2>&1 | tee -a logs/full.log
+      - name: Simpan ccache (juga saat gagal)
+        if: always() && inputs.cache
+        uses: actions/cache/save@v5
+        with:
+          path: .ccache
+          key: ccache-${{ needs.check.outputs.name }}-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Packing AnyKernel3
+        run: mkdir -p logs && bash scripts/pack.sh 2>&1 | tee -a logs/full.log
+      - name: Susun log error dan ringkasan
+        if: always()
+        env:
+          STATUS: ${{ job.status }}
+        run: bash scripts/report.sh
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: log-${{ needs.check.outputs.name }}
+          path: logs/
+          overwrite: true
+          if-no-files-found: ignore
+      - name: Upload hasil
+        uses: actions/upload-artifact@v7
+        with:
+          name: kernel-${{ needs.check.outputs.name }}
+          path: dist/
+
+  release:
+    name: 3. Release
+    needs: [check, build]
+    if: >-
+      !cancelled() && needs.check.result == 'success' &&
+      ((inputs.release && needs.build.result == 'success') || inputs.release_log)
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+      - name: Ambil hasil kernel
+        if: inputs.release && needs.build.result == 'success'
+        uses: actions/download-artifact@v8
+        with:
+          name: kernel-${{ needs.check.outputs.name }}
+          path: dist
+      - name: Ambil log
+        if: inputs.release_log
+        uses: actions/download-artifact@v8
+        with:
+          name: log-${{ needs.check.outputs.name }}
+          path: logs
+      - name: Buat release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VARIANT: ${{ needs.check.outputs.name }}
+          BRANCH: ${{ inputs.branch }}
+          RESULT: ${{ needs.build.result }}
+        run: |
+          mkdir -p dist logs
+          mapfile -t files < <(find dist logs -type f -size +0 \( -path 'dist/*' -o -name '*.log' -o -name final.config -o -name rej.zip \))
+          title="Realme XT $VARIANT #$GITHUB_RUN_NUMBER" flags=()
+          if [ "$RESULT" != success ]; then title="[$([ "$LOG_LANG" = English ] && echo FAILED || echo GAGAL)] $title" flags=(--prerelease); fi
+          gh release create "$VARIANT-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" "${files[@]}" "${flags[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "$title" --notes "Kernel branch: $BRANCH"
+      - name: Perbarui OTA
+        if: inputs.ota && inputs.release && needs.build.result == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VARIANT: ${{ needs.check.outputs.name }}
+          BRANCH: ${{ inputs.branch }}
+          TAG: ${{ needs.check.outputs.name }}-${{ github.run_number }}-${{ github.run_attempt }}
+        run: bash scripts/ota.sh
