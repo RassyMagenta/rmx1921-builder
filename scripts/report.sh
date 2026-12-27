@@ -2,7 +2,7 @@
 # Selalu membuat logs/error.log. Ringkasan ditulis hanya kalau build gagal.
 source scripts/lang.sh
 mkdir -p logs
-pattern='error:|undefined (reference|symbol)|No rule to make target|\*\*\* |curl: \(|fatal:|FAILED|saving rejects|can.t find file to patch|previously applied'
+pattern='error:|undefined (reference|symbol)|No rule to make target|\*\*\* |curl: \(|fatal:|FAILED|saving rejects|can.t find file to patch|previously applied|Failed to |FAILED:|ninja: build stopped'
 grep -nE -B3 -A3 "$pattern" logs/full.log > logs/error.log 2>/dev/null
 if [ "$STATUS" = success ]; then
   [ -s logs/error.log ] || echo "$(t "Tidak ada error." "No errors.")" > logs/error.log

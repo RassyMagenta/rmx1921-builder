@@ -41,7 +41,7 @@ jobs:
   check:
     name: 1. Cek sumber
     if: github.event.repository.owner.id == github.event.sender.id
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Cek device tree
         run: git ls-remote --exit-code --heads "$TREE" "$TREE_BRANCH"
@@ -49,7 +49,7 @@ jobs:
   build:
     name: 2. Build recovery
     needs: check
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v6
       - uses: rokibhasansagar/slimhub_actions@main
@@ -127,7 +127,7 @@ jobs:
     if: >-
       !cancelled() && needs.check.result == 'success' &&
       ((inputs.release && needs.build.result == 'success') || inputs.release_log)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
