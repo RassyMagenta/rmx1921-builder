@@ -1,13 +1,13 @@
 # Put your patch here: kernel
 
-Taruh file berakhiran `.patch` di folder ini.
+Taruh file berakhiran `.patch` di folder branch, misalnya `susfs/1-fix.patch`.
 
 ## Aturan
 
 1. Nama diawali angka, dijalankan dari yang terkecil: `1-fix.patch`, `2-lain.patch`, `20-baru.patch`.
 2. Diterapkan dengan `patch -p1` dari root source kernel, jadi path diawali `a/` dan `b/`.
 3. Simpan dengan akhir baris LF (bukan CRLF).
-4. Folder ini berlaku untuk semua branch. Khusus satu branch, pakai `patches/<nama-branch>/`.
+4. Taruh di `patches/kernel/<nama-branch>/` (tanda `/` diganti `-`). File `.patch` langsung di `patches/kernel/` diabaikan.
 
 ## Contoh isi
 

@@ -1,0 +1,103 @@
+From e771c327c53d18fcd1cc1405333cc5ed703e2be8 Mon Sep 17 00:00:00 2001
+From: RassyMagenta <rassymagenta132@gmail.com>
+Date: Sun, 27 Dec 2026 21:30:23 +0700
+Subject: [PATCH 6/6] KernelSU: wireup susfs
+
+testing
+---
+ drivers/kernelsu/supercall/supercall.c | 78 ++++++++++++++++++++++++++
+ 1 file changed, 78 insertions(+)
+
+diff --git a/drivers/kernelsu/supercall/supercall.c b/drivers/kernelsu/supercall/supercall.c
+index e6a1e75ebedc..d1c5d91842ba 100644
+--- a/drivers/kernelsu/supercall/supercall.c
++++ b/drivers/kernelsu/supercall/supercall.c
+@@ -105,7 +105,85 @@ int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user
+ 
+ 		return 0;
+ 	}
++#ifdef CONFIG_KSU_SUSFS
++	if (magic2 == SUSFS_MAGIC) {
++		// only root is allowed to configure susfs
++		if (!!current_uid().val)
++			return 0;
++
++		/*
++		 * v2.0.0+ susfs4ksu wire protocol: userspace calls
++		 * syscall(SYS_reboot, KSU_INSTALL_MAGIC1, SUSFS_MAGIC, cmd, info),
++		 * where `cmd` is one of the CMD_SUSFS_* opcodes and `info` is a
++		 * pointer to the opcode-specific struct fs/susfs.c expects. `arg`
++		 * here is already `void __user **`, exactly the calling convention
++		 * every susfs_* handler below is written against, so each case
++		 * just forwards it untouched. The actual success/failure of the
++		 * operation is reported back through that struct's own `err`
++		 * field (written by the handler itself via copy_to_user), not
++		 * through this syscall's return value, so we always return 0
++		 * once dispatched. This is SUSFS's own protocol, unrelated to
++		 * the separate ksu_toolkit extensions below, so it's handled
++		 * here rather than in downstream/toolkit.h.
++		 */
++		switch (cmd) {
++		case CMD_SUSFS_ADD_SUS_PATH:
++			susfs_add_sus_path(arg);
++			break;
++		case CMD_SUSFS_ADD_SUS_PATH_LOOP:
++			susfs_add_sus_path_loop(arg);
++			break;
++		case CMD_SUSFS_SET_SUS_PATH_UID_FILTER:
++			susfs_set_sus_path_uid_filter(arg);
++			break;
++		case CMD_SUSFS_HIDE_SUS_MNTS_FOR_NON_SU_PROCS:
++			susfs_set_hide_sus_mnts_for_non_su_procs(arg);
++			break;
++		case CMD_SUSFS_ADD_SUS_KSTAT:
++		case CMD_SUSFS_ADD_SUS_KSTAT_STATICALLY:
++			susfs_add_sus_kstat(arg);
++			break;
++		case CMD_SUSFS_UPDATE_SUS_KSTAT:
++			susfs_update_sus_kstat(arg);
++			break;
++		case CMD_SUSFS_SET_UNAME:
++			susfs_set_uname(arg);
++			break;
++		case CMD_SUSFS_ENABLE_LOG:
++			susfs_enable_log(arg);
++			break;
++		case CMD_SUSFS_SET_CMDLINE_OR_BOOTCONFIG:
++			susfs_set_cmdline_or_bootconfig(arg);
++			break;
++		case CMD_SUSFS_ADD_OPEN_REDIRECT:
++			susfs_add_open_redirect(arg);
++			break;
++		case CMD_SUSFS_ADD_SUS_MAP:
++			susfs_add_sus_map(arg);
++			break;
++		case CMD_SUSFS_SET_PRIORITY_UID_FILTER:
++			susfs_set_priority_uid_filter(arg);
++			break;
++		case CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING:
++			susfs_set_avc_log_spoofing(arg);
++			break;
++		case CMD_SUSFS_SHOW_ENABLED_FEATURES:
++			susfs_get_enabled_features(arg);
++			break;
++		case CMD_SUSFS_SHOW_VARIANT:
++			susfs_show_variant(arg);
++			break;
++		case CMD_SUSFS_SHOW_VERSION:
++			susfs_show_version(arg);
++			break;
++		default:
++			pr_err("susfs: unsupported cmd 0x%x\n", cmd);
++			break;
++		}
+ 
++		return 0;
++	}
++#endif
+ 	toolkit_handle_sys_reboot(magic1, magic2, cmd, arg);
+ 	return 0;
+ }
+-- 
+2.98.0
+

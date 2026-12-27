@@ -17,6 +17,11 @@ on:
         description: Gabungkan DTB qcom ke AnyKernel3
         type: boolean
         default: false
+      use_patch:
+        description: "Pakai patch dari patches/kernel/<branch>/"
+        type: choice
+        default: "Ya"
+        options: ["Ya", "Tidak"]
       cache:
         description: "Pakai ccache (hilangkan centang untuk clean build)"
         type: boolean
@@ -81,6 +86,8 @@ jobs:
       - name: Ambil source dan toolchain
         run: mkdir -p logs && bash scripts/fetch.sh 2>&1 | tee -a logs/full.log
       - name: Terapkan patch
+        env:
+          USE_PATCH: ${{ inputs.use_patch }}
         run: mkdir -p logs && bash scripts/patch.sh 2>&1 | tee -a logs/full.log
       - name: Ambil ccache
         if: inputs.cache

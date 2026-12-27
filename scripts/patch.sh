@@ -7,7 +7,15 @@ mkdir -p logs
 shopt -s nullglob
 SRC=${SRC:-kernel}
 patches=()
-for d in ${PATCH_DIRS:-kernel "$VARIANT"}; do patches+=("$ROOT/patches/$d"/*.patch); done
+if [ "${USE_PATCH:-Ya}" = Tidak ]; then
+  echo "$(t "Patch dimatikan, source dibiarkan bersih" "Patching disabled, source left clean")" | tee logs/patch.log
+  exit 0
+fi
+# Patch yang salah tempat tidak diterapkan, beri tahu supaya tidak terlewat
+if [ -z "${PATCH_DIRS:-}" ] && compgen -G "$ROOT/patches/kernel/*.patch" >/dev/null; then
+  echo "::warning::$(t "Patch langsung di patches/kernel/ diabaikan, pindahkan ke folder branch" "Patches directly in patches/kernel/ are ignored, move them into a branch folder")"
+fi
+for d in ${PATCH_DIRS:-"kernel/$VARIANT"}; do patches+=("$ROOT/patches/$d"/*.patch); done
 if [ ${#patches[@]} -eq 0 ]; then
   echo "$(t "Tidak ada patch untuk $VARIANT" "No patches for $VARIANT")" | tee logs/patch.log
   exit 0
