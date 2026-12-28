@@ -39,6 +39,10 @@ on:
         description: "Perbarui JSON OTA (perlu centang release)"
         type: boolean
         default: false
+      symbols:
+        description: "Sertakan System.map dan vmlinux"
+        type: boolean
+        default: true
       release_log:
         description: "Release log (build, error, full), juga saat gagal"
         type: boolean
@@ -107,6 +111,8 @@ jobs:
           path: .ccache
           key: ccache-${{ needs.check.outputs.name }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Packing AnyKernel3
+        env:
+          SYMBOLS: ${{ inputs.symbols }}
         run: mkdir -p logs && bash scripts/pack.sh 2>&1 | tee -a logs/full.log
       - name: Susun log error dan ringkasan
         if: always()

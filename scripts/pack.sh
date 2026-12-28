@@ -28,6 +28,18 @@ rm -rf tmp/.git
 zip_name="RMX1921-$VARIANT-$(date +%Y%m%d-%H%M).zip"
 (cd tmp && 7za a -mx9 "../dist/$zip_name" . >/dev/null)
 
+# File debug: System.map dan vmlinux (dikompres karena besar)
+if [ "${SYMBOLS:-true}" = true ]; then
+  for f in System.map vmlinux; do
+    [ -f "kernel/out/$f" ] || { echo "::warning::$f $(t "tidak ditemukan" "not found")"; continue; }
+    if [ "$f" = vmlinux ]; then
+      xz -T0 -c "kernel/out/$f" > "dist/vmlinux-$VARIANT.xz"
+    else
+      cp "kernel/out/$f" "dist/System.map-$VARIANT"
+    fi
+  done
+fi
+
 # Modul .ko dipaket terpisah, kalau ada
 (cd kernel/out && find . -name '*.ko' -not -path './scripts/*' -not -path './tools/*' > "$ROOT/logs/modules.txt")
 if [ -s logs/modules.txt ]; then
