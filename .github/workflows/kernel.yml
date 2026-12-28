@@ -8,6 +8,10 @@ on:
         description: "Branch kernel (susfs, 17KSU, 16KSU, 17-bpf, ...)"
         type: string
         required: true
+      version:
+        description: "Versi kernel, mis. v1.0 (kosong = otomatis <branch>-r<nomor run>)"
+        type: string
+        required: false
       fragment:
         description: "Config tambahan, opsional (petrichor.config / merger.config)"
         type: string
@@ -39,10 +43,6 @@ on:
         description: "Perbarui JSON OTA (perlu centang release)"
         type: boolean
         default: false
-      symbols:
-        description: "Sertakan System.map dan vmlinux"
-        type: boolean
-        default: true
       release_log:
         description: "Release log (build, error, full), juga saat gagal"
         type: boolean
@@ -58,7 +58,7 @@ env:
 jobs:
   check:
     name: 1. Cek sumber
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     env:
       BRANCH: ${{ inputs.branch }}
       FRAGMENT: ${{ inputs.fragment }}
@@ -73,13 +73,13 @@ jobs:
   build:
     name: 2. Build
     needs: check
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     env:
       VARIANT: ${{ needs.check.outputs.name }}
       BRANCH: ${{ inputs.branch }}
       FRAGMENT: ${{ inputs.fragment }}
       GENDTB: ${{ inputs.dtb }}
-      CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
+      CCACHE_COMPILERCHECK: content
       CCACHE_NOHASHDIR: "true"
       CCACHE_HARDLINK: "true"
       CCACHE_DIR: ${{ github.workspace }}/.ccache
@@ -111,8 +111,6 @@ jobs:
           path: .ccache
           key: ccache-${{ needs.check.outputs.name }}-${{ github.run_id }}-${{ github.run_attempt }}
       - name: Packing AnyKernel3
-        env:
-          SYMBOLS: ${{ inputs.symbols }}
         run: mkdir -p logs && bash scripts/pack.sh 2>&1 | tee -a logs/full.log
       - name: Susun log error dan ringkasan
         if: always()
@@ -139,7 +137,7 @@ jobs:
     if: >-
       !cancelled() && needs.check.result == 'success' &&
       ((inputs.release && needs.build.result == 'success') || inputs.release_log)
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
@@ -162,10 +160,11 @@ jobs:
           VARIANT: ${{ needs.check.outputs.name }}
           BRANCH: ${{ inputs.branch }}
           RESULT: ${{ needs.build.result }}
+          CUSTOM_VERSION: ${{ inputs.version }}
         run: |
           mkdir -p dist logs
           mapfile -t files < <(find dist logs -type f -size +0 \( -path 'dist/*' -o -name '*.log' -o -name final.config -o -name rej.zip \))
-          title="Realme XT $VARIANT #$GITHUB_RUN_NUMBER" flags=()
+          title="Realme XT $VARIANT ${CUSTOM_VERSION:-#$GITHUB_RUN_NUMBER}" flags=()
           if [ "$RESULT" != success ]; then title="[$([ "$LOG_LANG" = English ] && echo FAILED || echo GAGAL)] $title" flags=(--prerelease); fi
           gh release create "$VARIANT-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" "${files[@]}" "${flags[@]}" \
             --repo "$GITHUB_REPOSITORY" \
@@ -176,5 +175,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VARIANT: ${{ needs.check.outputs.name }}
           BRANCH: ${{ inputs.branch }}
+          CUSTOM_VERSION: ${{ inputs.version }}
           TAG: ${{ needs.check.outputs.name }}-${{ github.run_number }}-${{ github.run_attempt }}
         run: bash scripts/ota.sh

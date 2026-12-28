@@ -8,7 +8,7 @@ export PATH="$ROOT/clang/bin:$PATH"
 export CROSS_COMPILE="$ROOT/gcc-64/bin/aarch64-linux-android-"
 export CROSS_COMPILE_ARM32="$ROOT/gcc-32/bin/arm-linux-androideabi-"
 if [ "${USE_CACHE:-true}" = true ]; then
-  ccache -M 2G && ccache -z
+  ccache -M 5G && ccache -z
 else
   export CCACHE_DISABLE=1
   echo "$(t "Clean build: ccache dimatikan" "Clean build: ccache disabled")"
@@ -29,6 +29,7 @@ if [ -n "$FRAGMENT" ]; then
   kmake olddefconfig
 fi
 cp out/.config "$ROOT/logs/final.config"
+bash "$ROOT/scripts/verify-config.sh" out/.config "${FRAGMENT:+arch/arm64/configs/$FRAGMENT}" 2>&1 | tee "$ROOT/logs/config-drop.log"
 echo "::endgroup::"
 
 echo "::group::Compile"

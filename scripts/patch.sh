@@ -27,7 +27,7 @@ ok=0 failed=()
 for p in "${patches[@]}"; do
   name=${p#"$ROOT/patches/"}
   echo "== $name" | tee -a logs/patch.log
-  if patch -d "$SRC" -p1 --forward --batch < "$p" 2>&1 | tee -a logs/patch.log; then
+  if patch -d "$SRC" -p1 --forward --batch --fuzz=0 < "$p" 2>&1 | tee -a logs/patch.log; then
     ok=$((ok + 1))
     continue
   fi

@@ -23,22 +23,17 @@ elif [ "$GENDTB" = true ]; then
   cat "${dtbs[@]}" > tmp/dtb
 fi
 
+# Image tanpa DTB hampir pasti tidak boot, jangan sampai terpaket
+if [ "$image" != Image.gz-dtb ] && [ ! -f tmp/dtb ]; then
+  echo "::error::$(t "$image tidak membawa DTB. Centang opsi dtb" "$image has no DTB. Enable the dtb option")"; exit 1
+fi
+
 cp -r ak3/. tmp/
 rm -rf tmp/.git
 zip_name="RMX1921-$VARIANT-$(date +%Y%m%d-%H%M).zip"
-(cd tmp && 7za a -mx9 "../dist/$zip_name" . >/dev/null)
+(cd tmp && zip -qr9 "../dist/$zip_name" .)
 
-# File debug: System.map dan vmlinux (dikompres karena besar)
-if [ "${SYMBOLS:-true}" = true ]; then
-  for f in System.map vmlinux; do
-    [ -f "kernel/out/$f" ] || { echo "::warning::$f $(t "tidak ditemukan" "not found")"; continue; }
-    if [ "$f" = vmlinux ]; then
-      xz -T0 -c "kernel/out/$f" > "dist/vmlinux-$VARIANT.xz"
-    else
-      cp "kernel/out/$f" "dist/System.map-$VARIANT"
-    fi
-  done
-fi
+git -C kernel rev-parse HEAD > dist/kernel-commit.txt
 
 # Modul .ko dipaket terpisah, kalau ada
 (cd kernel/out && find . -name '*.ko' -not -path './scripts/*' -not -path './tools/*' > "$ROOT/logs/modules.txt")

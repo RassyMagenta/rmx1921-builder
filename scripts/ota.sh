@@ -8,18 +8,27 @@ repo_url="https://github.com/$GITHUB_REPOSITORY"
 raw="https://raw.githubusercontent.com/$GITHUB_REPOSITORY/ota"
 work=$(mktemp -d)
 git clone -q "${OTA_REMOTE:-https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY.git}" "$work"
-git -C "$work" checkout -q ota 2>/dev/null || { git -C "$work" checkout -q --orphan ota; git -C "$work" rm -rqf . ; }
+git -C "$work" checkout -q ota 2>/dev/null || { git -C "$work" checkout -q --orphan ota; git -C "$work" rm -rqf --ignore-unmatch . ; }
 
-# Changelog: 20 commit terakhir branch kernel
+# Versi dari input workflow; kosong = otomatis
+version=${CUSTOM_VERSION:-$VARIANT-r$GITHUB_RUN_NUMBER}
+
+# Changelog teks polos: info build, lalu 20 commit sampai commit yang benar-benar dibuild
 source scripts/config.sh
 slug=${KERNEL_SOURCE#https://github.com/}; slug=${slug%.git}
-gh api -X GET "repos/$slug/commits" -f sha="$BRANCH" -F per_page=20 \
-  --jq '.[] | "- " + (.commit.message | split("\n")[0])' > "$work/$VARIANT-changelog.txt" \
-  || echo "Kernel branch: $BRANCH" > "$work/$VARIANT-changelog.txt"
+commit=$(cat dist/kernel-commit.txt)
+today=$(TZ=Asia/Jakarta date +%F)
+log="$work/$VARIANT-changelog.txt"
+printf 'RMX1921 %s %s\nDate: %s\nBranch: %s\nCommit: %s\nFile: %s\n\n' \
+  "$VARIANT" "$version" "$today" "$BRANCH" "${commit:0:12}" "${zip##*/}" > "$log"
+if commits=$(gh api -X GET "repos/$slug/commits" -f sha="$commit" -F per_page=20 \
+  --jq '.[] | "- " + (.commit.message | split("\n")[0])'); then
+  echo "$commits" >> "$log"
+fi
 
-NAME="RMX1921 $VARIANT" VERSION="$VARIANT-r$GITHUB_RUN_NUMBER" \
+NAME="RMX1921 $VARIANT" VERSION="$version" \
 LINK="$repo_url/releases/download/$TAG/${zip##*/}" LOG="$raw/$VARIANT-changelog.txt" \
-DATE=$(TZ=Asia/Jakarta date +%F) SHA1=$(sha1sum "$zip" | cut -d' ' -f1) SUPPORT="$repo_url" \
+DATE=$today SHA1=$(sha1sum "$zip" | cut -d' ' -f1) SUPPORT="${SUPPORT_URL:-$repo_url}" \
 python3 - > "$work/$VARIANT.json" <<'JSON'
 import json, os
 e = os.environ
@@ -28,9 +37,22 @@ kernel = {"name": e["NAME"], "version": e["VERSION"], "link": e["LINK"],
 print(json.dumps({"kernel": kernel, "support": {"link": e["SUPPORT"]}}, indent=2))
 JSON
 
+# Unduh tanpa login, sama seperti aplikasi. JSON tidak diperbarui kalau link atau checksum salah.
+link="$repo_url/releases/download/$TAG/${zip##*/}"
+curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$work.zip" "$link" || {
+  echo "::error::$(t "Link OTA tidak bisa diunduh (repo privat?): $link" "OTA link is not downloadable (private repo?): $link")"; exit 1; }
+[ "$(sha1sum "$work.zip" | cut -d' ' -f1)" = "$(sha1sum "$zip" | cut -d' ' -f1)" ] || {
+  echo "::error::$(t "SHA1 file yang diunduh tidak cocok" "Downloaded file SHA1 mismatch")"; exit 1; }
+rm -f "$work.zip"
+
 git -C "$work" add "$VARIANT.json" "$VARIANT-changelog.txt"
-git -C "$work" -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -qm "OTA $VARIANT r$GITHUB_RUN_NUMBER"
-git -C "$work" push -q origin ota
+git -C "$work" -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com commit -qm "OTA $VARIANT $version"
+# Kalau run lain lebih dulu push, susun ulang di atasnya lalu coba lagi
+for try in 1 2 3; do
+  git -C "$work" push -q origin ota && break
+  [ "$try" = 3 ] && exit 1
+  git -C "$work" -c user.name=github-actions -c user.email=github-actions@users.noreply.github.com pull -q --rebase origin ota
+done
 {
   echo "## OTA"
   echo "$(t 'Masukkan URL ini di aplikasi' 'Import this URL in the app'):"
