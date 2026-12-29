@@ -5,46 +5,42 @@ on:
   workflow_dispatch:
     inputs:
       branch:
-        description: "Branch kernel (susfs, 17KSU, 16KSU, 17-bpf, ...)"
+        description: "Branch"
         type: string
         required: true
       version:
-        description: "Versi kernel, mis. v1.0 (kosong = otomatis <branch>-r<nomor run>)"
+        description: "Versi (opsional)"
         type: string
         required: false
       fragment:
-        description: "Config tambahan, opsional (petrichor.config / merger.config)"
+        description: "Config tambahan"
         type: string
         required: false
         default: petrichor.config
       dtb:
-        description: Gabungkan DTB qcom ke AnyKernel3
+        description: "Gabung DTB"
         type: boolean
         default: false
       use_patch:
-        description: "Pakai patch dari patches/kernel/<branch>/"
+        description: "Patch"
         type: choice
-        default: "Ya"
+        default: "Tidak"
         options: ["Ya", "Tidak"]
       cache:
-        description: "Pakai ccache (hilangkan centang untuk clean build)"
+        description: "Pakai ccache"
         type: boolean
         default: true
       lang:
-        description: "Bahasa info log"
+        description: "Bahasa log"
         type: choice
         default: Indonesia
         options: [Indonesia, English]
       release:
-        description: Buat GitHub Release
+        description: "Release"
         type: boolean
         default: false
       ota:
-        description: "Perbarui JSON OTA (perlu centang release)"
-        type: boolean
-        default: false
-      release_log:
-        description: "Release log (build, error, full), juga saat gagal"
+        description: "OTA (perlu Release)"
         type: boolean
         default: false
 
@@ -121,8 +117,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: log-${{ needs.check.outputs.name }}
-          path: logs/
+          path: logs/${{ needs.check.outputs.name }}.log
+          archive: false
           overwrite: true
           if-no-files-found: ignore
       - name: Upload hasil
@@ -134,43 +130,32 @@ jobs:
   release:
     name: 3. Release
     needs: [check, build]
-    if: >-
-      !cancelled() && needs.check.result == 'success' &&
-      ((inputs.release && needs.build.result == 'success') || inputs.release_log)
+    if: inputs.release
     runs-on: ubuntu-24.04
     permissions:
       contents: write
     steps:
       - uses: actions/checkout@v6
       - name: Ambil hasil kernel
-        if: inputs.release && needs.build.result == 'success'
         uses: actions/download-artifact@v8
         with:
           name: kernel-${{ needs.check.outputs.name }}
           path: dist
-      - name: Ambil log
-        if: inputs.release_log
-        uses: actions/download-artifact@v8
-        with:
-          name: log-${{ needs.check.outputs.name }}
-          path: logs
       - name: Buat release
         env:
           GH_TOKEN: ${{ github.token }}
           VARIANT: ${{ needs.check.outputs.name }}
           BRANCH: ${{ inputs.branch }}
-          RESULT: ${{ needs.build.result }}
           CUSTOM_VERSION: ${{ inputs.version }}
         run: |
-          mkdir -p dist logs
-          mapfile -t files < <(find dist logs -type f -size +0 \( -path 'dist/*' -o -name '*.log' -o -name final.config -o -name rej.zip \))
-          title="Realme XT $VARIANT ${CUSTOM_VERSION:-#$GITHUB_RUN_NUMBER}" flags=()
-          if [ "$RESULT" != success ]; then title="[$([ "$LOG_LANG" = English ] && echo FAILED || echo GAGAL)] $title" flags=(--prerelease); fi
-          gh release create "$VARIANT-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" "${files[@]}" "${flags[@]}" \
+          # Hanya ZIP kernel dan modules.zip (kalau ada). Log ada di Artifacts.
+          files=(dist/RMX1921-*.zip)
+          [ -f dist/modules.zip ] && files+=(dist/modules.zip)
+          gh release create "$VARIANT-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" "${files[@]}" \
             --repo "$GITHUB_REPOSITORY" \
-            --title "$title" --notes "Kernel branch: $BRANCH"
+            --title "Realme XT $VARIANT ${CUSTOM_VERSION:-#$GITHUB_RUN_NUMBER}" --notes "Kernel branch: $BRANCH"
       - name: Perbarui OTA
-        if: inputs.ota && inputs.release && needs.build.result == 'success'
+        if: inputs.ota
         env:
           GH_TOKEN: ${{ github.token }}
           VARIANT: ${{ needs.check.outputs.name }}
