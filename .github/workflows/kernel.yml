@@ -147,8 +147,8 @@ jobs:
           BRANCH: ${{ inputs.branch }}
           CUSTOM_VERSION: ${{ inputs.version }}
         run: |
-          # Hanya ZIP kernel dan modules.zip (kalau ada). Log ada di Artifacts.
-          files=(dist/RMX1921-*.zip)
+          # ZIP kernel, ZIP debug (vmlinux + System.map), dan modules.zip (kalau ada). Log ada di Artifacts.
+          files=(dist/RMX1921-*.zip dist/debug-*.zip)
           [ -f dist/modules.zip ] && files+=(dist/modules.zip)
           gh release create "$VARIANT-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" "${files[@]}" \
             --repo "$GITHUB_REPOSITORY" \

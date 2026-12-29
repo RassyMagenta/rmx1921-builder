@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Terapkan patches/kernel/ dan patches/<branch>/ urut angka. Semua dicoba dulu, baru gagal.
+# Terapkan patches/kernel/<branch>/ urut nomor. Semua dicoba dulu, baru gagal.
 set -euo pipefail
 source scripts/lang.sh
 ROOT=$PWD
@@ -20,8 +20,17 @@ if [ ${#patches[@]} -eq 0 ]; then
   echo "$(t "Tidak ada patch untuk $VARIANT" "No patches for $VARIANT")" | tee logs/patch.log
   exit 0
 fi
-# Urutkan menurut angka pada nama file (1, 2, 20, 46)
-mapfile -t patches < <(for p in "${patches[@]}"; do printf '%s\t%s\n' "${p##*/}" "$p"; done | sort -t $'\t' -k1,1V | cut -f2-)
+# Urutan: nomor di awal nama (0001 = 1). Nomor sama: format-patch (4 digit) dulu, baru nomor biasa.
+# Nama tanpa nomor dijalankan paling akhir.
+sort_key() {
+  local name=${1##*/} num=999999 fmt=1
+  if [[ $name =~ ^([0-9]+) ]]; then
+    num=$((10#${BASH_REMATCH[1]}))
+    [ ${#BASH_REMATCH[1]} -ne 4 ] || fmt=0
+  fi
+  printf '%s\t%s\t%s\t%s\n' "$num" "$fmt" "$name" "$1"
+}
+mapfile -t patches < <(for p in "${patches[@]}"; do sort_key "$p"; done | sort -t $'\t' -k1,1n -k2,2n -k3,3V | cut -f4-)
 
 ok=0 failed=()
 for p in "${patches[@]}"; do
