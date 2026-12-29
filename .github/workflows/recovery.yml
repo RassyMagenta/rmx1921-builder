@@ -111,9 +111,8 @@ jobs:
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          path: logs/OrangeFox.log
+          path: artlog/*.log
           archive: false
-          overwrite: true
       - uses: actions/upload-artifact@v7
         with:
           name: recovery

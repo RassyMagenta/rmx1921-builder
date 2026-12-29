@@ -117,9 +117,8 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          path: logs/${{ needs.check.outputs.name }}.log
+          path: artlog/*.log
           archive: false
-          overwrite: true
           if-no-files-found: ignore
       - name: Upload hasil
         uses: actions/upload-artifact@v7

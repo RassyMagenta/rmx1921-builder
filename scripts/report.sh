@@ -6,6 +6,10 @@ pattern='error:|undefined (reference|symbol)|No rule to make target|\*\*\* |curl
 grep -nE -B3 -A3 "$pattern" logs/full.log > logs/error.log 2>/dev/null
 # Satu file <varian>.log untuk Artifacts, dibuat saat sukses maupun gagal
 combine() {
+  # Re-run diberi akhiran nomor percobaan supaya nama artifact tidak bentrok
+  out="artlog/$VARIANT.log"
+  [ "${GITHUB_RUN_ATTEMPT:-1}" -gt 1 ] && out="artlog/$VARIANT-$GITHUB_RUN_ATTEMPT.log"
+  mkdir -p artlog
   {
     echo "===== $VARIANT | status: $STATUS ====="
     for f in logs/error.log logs/full.log logs/final.config $(find logs/rej -type f 2>/dev/null | sort); do
@@ -13,7 +17,7 @@ combine() {
       printf '\n===== %s =====\n' "${f#logs/}"
       cat "$f"
     done
-  } > "logs/$VARIANT.log"
+  } > "$out"
 }
 if [ "$STATUS" = success ]; then
   [ -s logs/error.log ] || echo "$(t "Tidak ada error." "No errors.")" > logs/error.log
