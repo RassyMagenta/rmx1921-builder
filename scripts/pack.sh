@@ -35,13 +35,13 @@ zip_name="RMX1921-$VARIANT-$(date +%Y%m%d-%H%M).zip"
 
 git -C kernel rev-parse HEAD > dist/kernel-commit.txt
 
-# Simbol untuk debugging. Namanya sengaja tidak diawali RMX1921- supaya tidak
-# tertukar dengan ZIP flash (dipakai release dan OTA)
+# File debugging, dirilis terpisah: System.map apa adanya, vmlinux dikompres xz
 for f in vmlinux System.map; do
   [ -f "kernel/out/$f" ] || { echo "::error::$(t "$f tidak ditemukan" "$f not found")"; exit 1; }
 done
-debug_name="debug-${zip_name#RMX1921-}"
-zip -qj9 "dist/$debug_name" kernel/out/vmlinux kernel/out/System.map
+cp kernel/out/System.map dist/System.map
+echo "$(t "Mengompres vmlinux (xz)..." "Compressing vmlinux (xz)...")"
+xz -9 -T0 -c kernel/out/vmlinux > dist/vmlinux.xz
 
 # Modul .ko dipaket terpisah, kalau ada
 (cd kernel/out && find . -name '*.ko' -not -path './scripts/*' -not -path './tools/*' > "$ROOT/logs/modules.txt")

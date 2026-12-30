@@ -7,6 +7,7 @@ mkdir -p logs
 export PATH="$ROOT/clang/bin:$PATH"
 export CROSS_COMPILE="$ROOT/gcc-64/bin/aarch64-linux-android-"
 export CROSS_COMPILE_ARM32="$ROOT/gcc-32/bin/arm-linux-androideabi-"
+export KBUILD_BUILD_USER=Petrichor KBUILD_BUILD_HOST=RassyMagenta TZ=Asia/Jakarta
 if [ "${USE_CACHE:-true}" = true ]; then
   ccache -M 5G && ccache -z
 else
@@ -24,12 +25,24 @@ kmake() {
 
 echo "::group::Defconfig"
 kmake "$DEFCONFIG" 2>&1 | tee "$ROOT/logs/defconfig.log"
-if [ -n "$FRAGMENT" ]; then
-  ./scripts/kconfig/merge_config.sh -O out/ -m out/.config "arch/arm64/configs/$FRAGMENT" 2>&1 | tee -a "$ROOT/logs/defconfig.log"
+# FRAGMENT boleh lebih dari satu, dipisah koma. Digabung urut, yang belakang menimpa.
+IFS=', ' read -ra frags <<< "$FRAGMENT"
+files=()
+for f in "${frags[@]}"; do files+=("arch/arm64/configs/$f"); done
+combined=''
+if [ ${#files[@]} -gt 0 ]; then
+  echo "$(t "Config digabung (urut)" "Merging configs (in order)"): ${frags[*]}"
+  ./scripts/kconfig/merge_config.sh -O out/ -m out/.config "${files[@]}" 2>&1 | tee -a "$ROOT/logs/defconfig.log"
   kmake olddefconfig
+  # Untuk pengecekan: tiap opsi hanya nilai terakhirnya
+  combined="$ROOT/logs/fragments.config"
+  for f in "${files[@]}"; do cat "$f"; echo; done | tr -d '\r' | awk '
+    match($0, /^(# )?CONFIG_[A-Za-z0-9_]+(=| is not set)/) {
+      k = $0; sub(/^# /, "", k); sub(/[= ].*/, "", k); v[k] = $0 }
+    END { for (k in v) print v[k] }' | sort > "$combined"
 fi
 cp out/.config "$ROOT/logs/final.config"
-bash "$ROOT/scripts/verify-config.sh" out/.config "${FRAGMENT:+arch/arm64/configs/$FRAGMENT}" 2>&1 | tee "$ROOT/logs/config-drop.log"
+bash "$ROOT/scripts/verify-config.sh" out/.config "$combined" 2>&1 | tee "$ROOT/logs/config-drop.log"
 echo "::endgroup::"
 
 echo "::group::Compile"

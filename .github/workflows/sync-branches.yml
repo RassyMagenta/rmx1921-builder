@@ -1,0 +1,43 @@
+name: Sync branch from Kernel Source
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 */6 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          # GITHUB_TOKEN tidak boleh mengubah file workflow, jadi pakai token sendiri
+          token: ${{ secrets.WORKFLOW_TOKEN }}
+          # Wajib 2: dengan 1, amend akan membuang seluruh history
+          fetch-depth: 2
+      - name: Perbarui dropdown
+        run: bash scripts/sync-branches.sh
+      - name: Commit kalau ada perubahan
+        run: |
+          git diff --quiet && exit 0
+          git config user.name github-actions
+          git config user.email github-actions@users.noreply.github.com
+          source scripts/config.sh
+          export TZ=Asia/Jakarta
+          bulan=(Jan Feb Mar Apr Mei Jun Jul Agu Sep Okt Nov Des)
+          read -r d m y jam <<< "$(date '+%-d %-m %Y %H:%M:%S')"
+          judul="Sync branch"
+          isi="Sync from ${KERNEL_SOURCE%.git}
+          Date : $d ${bulan[m-1]} $y
+          Time : $jam"
+          # Amend hanya kalau commit terakhir memang commit sinkron buatan bot
+          amend=()
+          case "$(git log -1 --format='%an|%s')" in
+            "github-actions|$judul" | "github-actions|Sync from "* | "github-actions|Sinkron daftar branch kernel") amend=(--amend) ;;
+          esac
+          git commit -a "${amend[@]}" -m "$judul" -m "$isi"
+          # Ditolak kalau ada push lain sejak checkout; dicoba lagi di jadwal berikutnya
+          git push --force-with-lease

@@ -6,14 +6,18 @@ on:
     inputs:
       branch:
         description: "Branch"
-        type: string
+        type: choice
         required: true
+        default: "17KSU"
+        options:
+          - "17KSU"
+          - "susfs"
       version:
         description: "Versi (opsional)"
         type: string
         required: false
       fragment:
-        description: "Config tambahan"
+        description: "Config tambahan, pisah koma: petrichor.config,2.config (yang belakang menimpa)"
         type: string
         required: false
         default: petrichor.config
@@ -147,8 +151,8 @@ jobs:
           BRANCH: ${{ inputs.branch }}
           CUSTOM_VERSION: ${{ inputs.version }}
         run: |
-          # ZIP kernel, ZIP debug (vmlinux + System.map), dan modules.zip (kalau ada). Log ada di Artifacts.
-          files=(dist/RMX1921-*.zip dist/debug-*.zip)
+          # ZIP kernel, System.map, vmlinux.xz, dan modules.zip (kalau ada). Log ada di Artifacts.
+          files=(dist/RMX1921-*.zip dist/System.map dist/vmlinux.xz)
           [ -f dist/modules.zip ] && files+=(dist/modules.zip)
           gh release create "$VARIANT-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" "${files[@]}" \
             --repo "$GITHUB_REPOSITORY" \
@@ -161,4 +165,29 @@ jobs:
           BRANCH: ${{ inputs.branch }}
           CUSTOM_VERSION: ${{ inputs.version }}
           TAG: ${{ needs.check.outputs.name }}-${{ github.run_number }}-${{ github.run_attempt }}
+          USE_PATCH: ${{ inputs.use_patch }}
         run: bash scripts/ota.sh
+      - name: Hapus release dan tag lama
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VARIANT: ${{ needs.check.outputs.name }}
+          KEEP: 2
+        run: |
+          pola="^$VARIANT-[0-9]+-[0-9]+$"
+          # Release yang sedang dipakai OTA jangan dihapus
+          used=$(gh api "repos/$GH_REPO/contents/$VARIANT.json?ref=$VARIANT-ota" \
+            -H 'Accept: application/vnd.github.raw' 2>/dev/null | grep -o 'releases/download/[^/"]*' | cut -d/ -f3 || true)
+          # Tag diambil dulu. Kalau salah satu daftar gagal diambil, step berhenti sebelum menghapus
+          tags=$(gh api --paginate "repos/$GH_REPO/git/matching-refs/tags/$VARIANT-" --jq '.[].ref | ltrimstr("refs/tags/")')
+          releases=$(gh release list --limit 1000 --json tagName,publishedAt \
+            --jq 'sort_by(.publishedAt) | reverse | .[].tagName')
+          keep=$({ grep -E "$pola" <<< "$releases" || true; } | head -n "$KEEP"; echo "$used")
+          for tag in $({ grep -E "$pola" <<< "$tags" || true; }); do
+            grep -qxF -- "$tag" <<< "$keep" && continue
+            if grep -qxF -- "$tag" <<< "$releases"; then
+              gh release delete "$tag" --cleanup-tag --yes
+            else
+              gh api -X DELETE "repos/$GH_REPO/git/refs/tags/$tag"
+            fi
+          done
