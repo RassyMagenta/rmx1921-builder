@@ -1,0 +1,63 @@
+From 076ba608bd882d79dd5cee78e1a79f6f279bd30a Mon Sep 17 00:00:00 2001
+From: simonpunk <simonpunk2016@gmail.com>
+Date: Sun, 15 Nov 2026 10:49:51 +0800
+Subject: [PATCH 08/17] kernelsu: renew sus_path_uid_filter on packages.list
+ change
+
+Upstream wires the sus_path_uid_filter renew call into
+kernel/manager/pkg_observer.c's ksu_track_throne_tw_func() (official
+KernelSU's work-queue based throne tracker). RexxSU's pkg_observer.c on
+this tree uses a different design (inode-rename observer on
+/data/system/packages.list, see ksu_rename_observer() /
+ksu_rename_observer_slow()) that funnels both its fast and slow path
+into the shared track_throne(bool prune_only) in throne_tracker.c, so
+that is the correct single choke point for this tree instead.
+
+drivers/kernelsu/manager/throne_tracker.c
+- track_throne(): call susfs_parse_sus_path_app_strings() on every
+  invocation, gated under CONFIG_KSU_SUSFS_SUS_PATH. This re-resolves
+  the allow-listed app package names to uids whenever
+  /data/system/packages.list changes (app installed/uninstalled/
+  reinstalled), so a reinstalled allow-listed app's new uid is picked
+  up automatically instead of requiring a manual re-run of
+  set_sus_path_uid_filter.
+- susfs_parse_sus_path_app_strings() is declared in
+  include/linux/susfs.h, which ksu.c already #includes before
+  textually including manager/pkg_observer.c and
+  manager/throne_tracker.c in its unity build, so no extra include is
+  needed here.
+- susfs_parse_sus_path_app_strings() itself is self-guarding (an
+  atomic_cmpxchg skips the call if a resolve is already in flight, and
+  the actual resolving happens in its own kthread), so it is safe to
+  call unconditionally from both the first-run and threaded paths of
+  track_throne() without new locking concerns.
+
+This follow-up depends on the sus_path_uid_filter real implementation
+backported separately in
+"[BACKPORT] kernel & ksu_susfs: Add sus_path_uid_filter feature".
+
+Signed-off-by: simonpunk <simonpunk2016@gmail.com>
+---
+ drivers/kernelsu/manager/throne_tracker.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/drivers/kernelsu/manager/throne_tracker.c b/drivers/kernelsu/manager/throne_tracker.c
+index 5af0d95f3b33..a1d00cb36e4e 100644
+--- a/drivers/kernelsu/manager/throne_tracker.c
++++ b/drivers/kernelsu/manager/throne_tracker.c
+@@ -441,6 +441,12 @@ static int throne_tracker_thread(void *data)
+ 
+ void track_throne(bool prune_only)
+ {
++#ifdef CONFIG_KSU_SUSFS_SUS_PATH
++	// renew the sus_path_uid_filter bitmap on every packages.list change
++	// (ksu_rename_observer()/ksu_rename_observer_slow() both funnel here),
++	// so a reinstalled allow-listed app's new uid gets picked up.
++	susfs_parse_sus_path_app_strings();
++#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+ #ifndef CONFIG_KSU_THRONE_TRACKER_ALWAYS_THREADED
+ 	static void *label = &&first_run;
+ 	goto *label;
+-- 
+2.98.0
+

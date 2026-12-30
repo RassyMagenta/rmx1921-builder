@@ -1,0 +1,133 @@
+From 146d4fcaf5525c3dcf70bf42f2aa513f5668bec6 Mon Sep 17 00:00:00 2001
+From: RassyMagenta <rassymagenta132@gmail.com>
+Date: Thu, 31 Dec 2026 09:10:03 +0700
+Subject: [PATCH 17/17] fs: susfs: some bug fix
+
+---
+ fs/susfs.c | 33 +++++++++++++++++++++++++--------
+ 1 file changed, 25 insertions(+), 8 deletions(-)
+
+diff --git a/fs/susfs.c b/fs/susfs.c
+index ac10b40d3d50..28f609af701c 100644
+--- a/fs/susfs.c
++++ b/fs/susfs.c
+@@ -981,6 +981,8 @@ void susfs_update_sus_kstat(void __user **user_info) {
+ 			new_entry->target_ino = info.target_ino;
+ 			new_entry->target_dev = tmp_entry->target_dev;
+ 			new_entry->is_fuse = tmp_entry->is_fuse;
++			new_entry->spoofed_mnt_id = tmp_entry->spoofed_mnt_id;
++			memcpy(&new_entry->spoofed_kstatfs, &tmp_entry->spoofed_kstatfs, sizeof(new_entry->spoofed_kstatfs));
+ 			info.err = susfs_mark_inode_sus_kstat(new_entry->info.target_pathname, new_entry, true);
+ 			if (info.err) {
+ 				SUSFS_FAIL(info.err, "mark inode sus_kstat failed");
+@@ -1000,6 +1002,7 @@ void susfs_update_sus_kstat(void __user **user_info) {
+ 		}
+ 	}
+ 	mutex_unlock(&susfs_mutex_lock_sus_kstat);
++	kfree(new_entry);
+ 	info.err = -ENOENT;
+ 	SUSFS_FAIL(info.err, "entry not found, add_sus_kstat it first");
+ 
+@@ -1064,7 +1067,8 @@ void susfs_sus_kstat_spoof_generic_fillattr(struct inode *inode, struct kstat *s
+ out_spoof_kstat:
+ 	rcu_read_lock();
+ 	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, target_ino) {
+-		if (entry->target_dev == target_dev &&
++		if (entry->target_ino == target_ino &&
++			entry->target_dev == target_dev &&
+ 			entry->is_fuse == is_fuse)
+ 		{
+ 			SUSFS_LOGI("spoofing kstat for vfs_getattr_nosec, target_ino: %lu, target_dev: %u\n",
+@@ -1133,7 +1137,8 @@ void susfs_sus_kstat_spoof_show_map_vma(struct inode *inode, dev_t *out_dev, uns
+ out_spoof_kstat:
+ 	rcu_read_lock();
+ 	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, target_ino) {
+-		if (entry->target_dev == target_dev &&
++		if (entry->target_ino == target_ino &&
++			entry->target_dev == target_dev &&
+ 			entry->is_fuse == is_fuse)
+ 		{
+ 			SUSFS_LOGI("spoofing kstat for show_map_vma, target_ino: %lu, target_dev: %u\n", target_ino, target_dev);
+@@ -1155,7 +1160,8 @@ int susfs_sus_kstat_spoof_vfs_statfs(struct inode *inode, struct kstatfs *buf, b
+ 
+ 	rcu_read_lock();
+ 	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, target_inode->i_ino) {
+-		if (entry->target_dev == inode->i_sb->s_dev)
++		if (entry->target_ino == target_inode->i_ino &&
++			entry->target_dev == inode->i_sb->s_dev)
+ 		{
+ 			SUSFS_LOGI("spoofing kstat for vfs_statfs, target_ino: %lu, target_dev: %u\n", target_inode->i_ino, target_inode->i_sb->s_dev);
+ 			memcpy(buf, &entry->spoofed_kstatfs, sizeof(struct kstatfs));
+@@ -1172,7 +1178,8 @@ void susfs_sus_kstat_spoof_inotify_fdinfo(unsigned long *out_target_ino, dev_t *
+ 
+ 	rcu_read_lock();
+ 	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, *out_target_ino) {
+-		if (entry->target_dev == *out_target_dev)
++		if (entry->target_ino == *out_target_ino &&
++			entry->target_dev == *out_target_dev)
+ 		{
+ 			SUSFS_LOGI("spoofing kstat for inotify_fdinfo, target_ino: %lu, target_dev: %u\n", *out_target_ino, *out_target_dev);
+ 			*out_target_ino = entry->info.spoofed_ino;
+@@ -1189,7 +1196,8 @@ void susfs_sus_kstat_spoof_proc_fd_seq_show(int *out_target_mnt_id, unsigned lon
+ 
+ 	rcu_read_lock();
+ 	hash_for_each_possible_rcu(SUS_KSTAT_HLIST, entry, node, *out_target_ino) {
+-		if (entry->target_dev == target_dev)
++		if (entry->target_ino == *out_target_ino &&
++			entry->target_dev == target_dev)
+ 		{
+ 			SUSFS_LOGI("spoofing kstat for proc_fd_seq_show, target_ino: %lu, target_dev: %u\n", *out_target_ino, target_dev);
+ 			*out_target_mnt_id = entry->spoofed_mnt_id;
+@@ -1561,6 +1569,7 @@ struct filename *susfs_open_redirect_spoof_do_sys_openat(struct inode *inode) {
+ 
+ 	hash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {
+ 		if (!entry->reversed_lookup_only &&
++			entry->target_ino == inode->i_ino &&
+ 			entry->target_dev == inode->i_sb->s_dev)
+ 		{
+ 			switch(entry->info.uid_scheme) {
+@@ -1605,6 +1614,7 @@ int susfs_open_redirect_spoof_vfs_readlink(struct inode *inode, char __user *buf
+ 
+ 	hash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {
+ 		if (entry->reversed_lookup_only &&
++			entry->target_ino == inode->i_ino &&
+ 			entry->target_dev == inode->i_sb->s_dev)
+ 		{
+ 			SUSFS_LOGI("spoof path '%s' to '%s'\n",
+@@ -1633,6 +1643,7 @@ int susfs_open_redirect_spoof_do_proc_readlink(struct inode *inode, char *tmp_bu
+ 
+ 	hash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {
+ 		if (entry->reversed_lookup_only &&
++			entry->target_ino == inode->i_ino &&
+ 			entry->target_dev == inode->i_sb->s_dev)
+ 		{
+ 			SUSFS_LOGI("spoof path '%s' to '%s'\n",
+@@ -1662,6 +1673,7 @@ int susfs_open_redirect_spoof_show_map_vma_srcu(struct inode *inode, unsigned lo
+ 
+ 	hash_for_each_possible_rcu(OPEN_REDIRECT_HLIST, entry, node, inode->i_ino) {
+ 		if (entry->reversed_lookup_only &&
++			entry->target_ino == inode->i_ino &&
+ 			entry->target_dev == inode->i_sb->s_dev)
+ 		{
+ 			SUSFS_LOGI("spoof maps ino/dev/name for redirected path: '%s'\n",
+@@ -1771,9 +1783,14 @@ void susfs_get_enabled_features(void __user **user_info) {
+ 	size_t copied_size = 0;
+ 
+ 	if (!info) {
+-		info->err = -ENOMEM;
+-		SUSFS_FAIL(info->err, "memory allocation failed");
+-		goto out_copy_to_user;
++		int err = -ENOMEM;
++
++		SUSFS_FAIL(err, "memory allocation failed");
++		if (copy_to_user(&((struct st_susfs_enabled_features __user*)*user_info)->err, &err, sizeof(err))) {
++			err = -EFAULT;
++		}
++		SUSFS_DONE(err);
++		return;
+ 	}
+ 
+ 	if (copy_from_user(info, (struct st_susfs_enabled_features __user*)*user_info, sizeof(struct st_susfs_enabled_features))) {
+-- 
+2.98.0
+

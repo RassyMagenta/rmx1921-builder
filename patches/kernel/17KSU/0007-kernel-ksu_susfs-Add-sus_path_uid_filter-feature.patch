@@ -1,0 +1,640 @@
+From 0b2ac07bbad882b386700fd8af7974f5e658bebf Mon Sep 17 00:00:00 2001
+From: simonpunk <simonpunk2016@gmail.com>
+Date: Sun, 15 Nov 2026 00:39:33 +0800
+Subject: [PATCH 07/17] kernel & ksu_susfs: Add sus_path_uid_filter feature
+
+Allow restricting sus_path visibility to a user-defined set of apps.
+By default, every process with uid >= 10000 (the Android app uid
+range) is now denied (hidden from) the added sus paths; only the apps
+listed via "set_sus_path_uid_filter <app_pkg_names_separated_by_comma>"
+are excluded from hiding.
+
+This replaces the previous gating of susfs_is_inode_sus_path(), which
+required the calling process to be a real Zygote-forked, KSU-unshared
+("umounted") app AND to differ from the inode owner's uid. That meant
+sus_path was never hidden from a plain shell process (adb shell,
+Termux, etc.) even when it ran as a legitimate non-root app uid,
+because such a process never goes through KernelSU's umount
+procedure. The new uid-based check closes that gap.
+
+Includes the follow-up fix from upstream commit
+"kernel: sus_path: Fix wrong logic for isolated process"
+(all isolated/sandboxed process uids, >= 90000, must be denied by
+default too, not automatically allowed) folded directly into
+susfs_is_uid_allowed_for_sus_path(), since the two commits touch the
+exact same function and would not make sense to backport separately.
+
+kernel
+- include/linux/susfs_def.h: add <linux/bitops.h> and the shared
+  uid-filter range/bitmap macros (SUSFS_UID_FILTER_MIN_UID,
+  SUSFS_UID_FILTER_MAX_UID, _UID_NUM, _BITMAP_LEN).
+- fs/susfs.c: implement the filter as an RCU-published bitmap of
+  allow-listed uids, protected by a mutex. App names are validated
+  and resolved to uids from /data/system/packages.list with the
+  caller's cred temporarily swapped to ksu_cred (same
+  override_creds(ksu_cred)/revert_creds() pattern already used by
+  susfs_run_sus_path_loop() in this file) so the packages list can be
+  read regardless of the caller's own selinux domain. The raw app
+  string is stored so the bitmap can be rebuilt by a kthread later
+  (susfs_parse_sus_path_app_strings(), currently unwired to any
+  package-install/uninstall hook on this tree - call it manually,
+  e.g. again from post-fs-data.sh, after reinstalling an allow-listed
+  app, since its uid changes on reinstall).
+- fs/susfs.c: add susfs_is_uid_allowed_for_sus_path() and rework
+  susfs_is_inode_sus_path() to gate hiding on the caller's uid
+  (normalized via "% 100000" to fold isolated/cloned uids back into
+  the base range) instead of the previous umounted-app + inode-owner
+  check. Drop the now-unused is_i_uid_not_allowed() and
+  susfs_get_data_path() (verified unused anywhere else in this tree).
+- fs/susfs.c: replace the previous no-op stubs for
+  susfs_set_sus_path_uid_filter()/susfs_parse_sus_path_app_strings()
+  (CMD_SUSFS_SET_SUS_PATH_UID_FILTER already dispatched to them on
+  this tree) with the real implementation.
+
+BACKPORT NOTES (4.9 non-GKI / RexxSU):
+- This kernel is Linux 4.9 (non-GKI); susfs_is_inode_sus_path() here
+  never had the >= 6.6 mnt_idmap overload to begin with, so unlike
+  upstream's GKI patch-file edits to fs/namei.c / fs/readdir.c
+  (handled upstream in follow-up commit "kernel: Fix wrong header
+  gate"), no header/extern signature changes are needed on this tree
+  - the existing extern bool susfs_is_inode_sus_path(struct inode *)
+    declarations in fs/namei.c and fs/readdir.c are already correct.
+- susfs_switch_to_ksu_domain()/susfs_restore_creds() (used by a later
+  upstream revision of this feature) do not exist on this tree, so
+  this backport uses override_creds(ksu_cred)/revert_creds() directly,
+  mirroring the pattern already present in susfs_run_sus_path_loop().
+- The upstream KernelSU-side wiring of this commit
+  (kernel/supercall/dispatch.c dispatching
+  CMD_SUSFS_SET_SUS_PATH_UID_FILTER, kernel/manager/pkg_observer.c
+  renewing the bitmap on package events) is KernelSU-core-internal and
+  is NOT part of this patch:
+  * The CMD_SUSFS_SET_SUS_PATH_UID_FILTER dispatch to
+    susfs_set_sus_path_uid_filter() is already wired on this tree
+    (drivers/kernelsu/supercall/supercall.c, added when SUSFS was
+    first ported).
+  * drivers/kernelsu/manager/pkg_observer.c on this tree (RexxSU) uses
+    a rename-observer design, not upstream KernelSU's throne-tracker
+    work-queue, so the one-line "renew on package install/uninstall"
+    hook from upstream's sibling commit does not apply as-is. Wiring
+    an equivalent auto-renew hook into RexxSU's pkg_observer.c is a
+    separate, optional follow-up; until then, re-run
+    set_sus_path_uid_filter manually (e.g. from post-fs-data.sh on
+    every boot, as ksu_module_susfs already does) whenever an
+    allow-listed app is reinstalled.
+- The ksu_susfs userspace CLI's "set_sus_path_uid_filter
+  <app1,app2,...>" command already exists in the sidex15/susfs4ksu-
+  binaries (universal-binary) tool already in use on this device, so
+  no userspace/CLI changes are included here.
+
+Signed-off-by: simonpunk <simonpunk2016@gmail.com>
+---
+ fs/susfs.c                | 459 ++++++++++++++++++++++++++++++++++----
+ include/linux/susfs_def.h |   9 +
+ 2 files changed, 425 insertions(+), 43 deletions(-)
+
+diff --git a/fs/susfs.c b/fs/susfs.c
+index f8d1d0957d92..ea3151989085 100644
+--- a/fs/susfs.c
++++ b/fs/susfs.c
+@@ -17,6 +17,7 @@
+ #include <linux/security.h>
+ #include <linux/random.h>
+ #include <linux/kthread.h>
++#include <linux/vmalloc.h>
+ #include <linux/delay.h>
+ #include <linux/workqueue.h>
+ #include <linux/fsnotify_backend.h>
+@@ -174,68 +175,453 @@ static void susfs_run_sus_path_loop(void) {
+ 	revert_creds(saved);
+ }
+ 
+-static inline bool is_i_uid_not_allowed(uid_t i_uid) {
+-	return likely(current_uid().val != i_uid);
+-}
++bool susfs_is_uid_allowed_for_sus_path(uid_t uid);
+ 
+-/* - Please note that path inside /sdcard will be still visible to MediaProvider module,
+- *   since the uid of path like /sdcard/TWRP will be the uid of your MediaProvider module.
++/* - uid-based gating (BACKPORT of upstream simonpunk/susfs4ksu
++ *   "kernel & ksu_susfs: Add sus_path_uid_filter feature"):
++ *   sus_path is now hidden from every process with uid >= 10000
++ *   (the Android app uid range), except the apps explicitly allow-listed
++ *   via set_sus_path_uid_filter. This replaces the previous
++ *   umounted-app + inode-owner-uid check, which never hid paths from a
++ *   process that was not a real Zygote-forked, KSU-unshared app (e.g. a
++ *   shell tool such as Termux running as a plain non-root app).
+  */
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+-bool susfs_is_inode_sus_path(struct mnt_idmap* idmap, struct inode *inode)
+-#else
+ bool susfs_is_inode_sus_path(struct inode *inode)
+-#endif
+ {
++	uid_t uid = current_uid().val % 100000;
+ 	struct fuse_inode *fi = NULL;
+-	if (!susfs_is_current_proc_umounted_app()) {
++
++	if (uid < 10000) {
+ 		return false;
+ 	}
++
+ 	if (!inode->i_mapping) {
+ 		SUSFS_LOGE("inode->i_mapping is NULL\n");
+ 		return false;
+ 	}
++
+ 	if (inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
+ 		fi = get_fuse_inode(inode);
+ 		if (!fi || !fi->inode.i_mapping) {
+ 			SUSFS_LOGE("fi || fi->inode.i_mapping is NULL\n");
+ 			return false;
+ 		}
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+-		if (unlikely(test_bit(AS_FLAGS_SUS_PATH, &fi->inode.i_mapping->flags) &&
+-			is_i_uid_not_allowed(i_uid_into_vfsuid(idmap, &fi->inode).val)))
+-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+ 		if (unlikely(test_bit(AS_FLAGS_SUS_PATH, &fi->inode.i_mapping->flags) &&
+-			is_i_uid_not_allowed(i_uid_into_mnt(i_user_ns(&fi->inode), &fi->inode).val)))
+-#else
+-		if (unlikely(test_bit(AS_FLAGS_SUS_PATH, &fi->inode.i_mapping->flags) &&
+-			is_i_uid_not_allowed(fi->inode.i_uid.val)))
+-#endif
++			likely(!susfs_is_uid_allowed_for_sus_path(uid))))
+ 		{
+ 			SUSFS_LOGI("hiding path with ino '%lu'\n", inode->i_ino);
+ 			return true;
+ 		}
+ 		return false;
+ 	}
+-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
+-	if (unlikely(test_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags) &&
+-		is_i_uid_not_allowed(i_uid_into_vfsuid(idmap, inode).val)))
+-#elif LINUX_VERSION_CODE >= KERNEL_VERSION(5, 15, 0)
+-	if (unlikely(test_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags) &&
+-		is_i_uid_not_allowed(i_uid_into_mnt(i_user_ns(inode), inode).val)))
+-#else
++
+ 	if (unlikely(test_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags) &&
+-		is_i_uid_not_allowed(inode->i_uid.val)))
+-#endif
++		likely(!susfs_is_uid_allowed_for_sus_path(uid))))
+ 	{
+ 		SUSFS_LOGI("hiding path with ino '%lu'\n", inode->i_ino);
+ 		return true;
+ 	}
++
+ 	return false;
+ }
+ 
+-int susfs_get_data_path(struct path *path) {
+-	return kern_path("/data", LOOKUP_FOLLOW, path);
++/*****************************************/
++/* sus_path uid filter (bitmap)          */
++/*****************************************/
++/* The uids of the apps that are allow-listed to still see the added sus
++ * paths. By default every process with uid >= 10000 is denied (hidden
++ * from); only the apps resolved from the comma-separated package-name
++ * list set via set_sus_path_uid_filter are excluded from hiding.
++ * Effective only on processes with uid >= 10000.
++ */
++struct susfs_sus_path_uid_filter_bitmap {
++	struct rcu_head                 rcu;
++	unsigned long                   bits[SUSFS_UID_FILTER_BITMAP_LEN];
++};
++
++static struct susfs_sus_path_uid_filter_bitmap __rcu *sus_path_uid_filter_bitmap;
++static DEFINE_MUTEX(susfs_mutex_lock_sus_path_uid_filter);
++/*
++ * The app package names currently allow-listed. Stored so the uids can be
++ * resolved again whenever apps are installed/uninstalled, because the uid
++ * of an app changes when it is reinstalled. Protected by
++ * susfs_mutex_lock_sus_path_uid_filter.
++ */
++static char *susfs_sus_path_app_strings = NULL;
++/* Ensures only one resolving thread runs at the same time. */
++static atomic_t susfs_sus_path_app_strings_running = ATOMIC_INIT(0);
++static bool susfs_sus_path_uid_filter_set_before = false;
++
++/* Checks whether the given string is a valid app package name. */
++static bool susfs_is_valid_sus_path_app_name(const char *app_name) {
++	const char *p = app_name;
++	size_t len = strlen(app_name);
++
++	if (len == 0 || len > 255)
++		return false;
++
++	/* reject the relative paths to prevent any path traversal */
++	if (!strcmp(app_name, ".") || !strcmp(app_name, ".."))
++		return false;
++
++	for (; *p != '\0'; p++) {
++		if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
++			(*p >= '0' && *p <= '9') || *p == '.' || *p == '_')
++			continue;
++		return false;
++	}
++
++	return true;
++}
++
++/*
++ * Resolves the uid of the given app package name from
++ * /data/system/packages.list. Returns 0 on success, a negative errno on
++ * failure.
++ */
++static int susfs_resolve_sus_path_app_uid(const char *app_name, uid_t *uid) {
++	struct file *fp;
++	char *buf = NULL;
++	char *line, *tmp, *p;
++	char *pkg_name, *uid_str;
++	loff_t pos = 0;
++	size_t size;
++	unsigned long val;
++	int ret = -ENOENT;
++
++	if (!app_name || !*app_name || !uid)
++		return -EINVAL;
++
++	if (!susfs_is_valid_sus_path_app_name(app_name))
++		return -EINVAL;
++
++	fp = filp_open("/data/system/packages.list", O_RDONLY | O_NOATIME, 0);
++	if (IS_ERR(fp)) {
++		ret = PTR_ERR(fp);
++		SUSFS_LOGE("failed to open /data/system/packages.list: %d\n", ret);
++		return ret;
++	}
++
++	size = i_size_read(file_inode(fp));
++	if (size <= 0 || size > (4 * 1024 * 1024)) {
++		filp_close(fp, NULL);
++		return -EFBIG;
++	}
++
++	buf = vmalloc(size + 1);
++	if (!buf) {
++		filp_close(fp, NULL);
++		return -ENOMEM;
++	}
++	buf[size] = '\0';
++
++	ret = kernel_read(fp, buf, size, &pos);
++	filp_close(fp, NULL);
++	if (ret != (int)size) {
++		vfree(buf);
++		return -EIO;
++	}
++
++	line = buf;
++	while (line && *line) {
++		p = strchr(line, '\n');
++		if (p) {
++			*p = '\0';
++			tmp = p + 1;
++		} else {
++			tmp = NULL;
++		}
++
++		/* skip empty lines */
++		if (*line == '\0' || *line == '\r') {
++			line = tmp;
++			continue;
++		}
++
++		/* packages.list format: <package> <uid> <gid> ... */
++		pkg_name = strsep(&line, " \t");
++		if (!pkg_name || *pkg_name == '\0') {
++			line = tmp;
++			continue;
++		}
++
++		uid_str = strsep(&line, " \t");
++		if (!uid_str || *uid_str == '\0') {
++			line = tmp;
++			continue;
++		}
++
++		if (!strcmp(pkg_name, app_name)) {
++			if (kstrtoul(uid_str, 10, &val)) {
++				vfree(buf);
++				return -EINVAL;
++			}
++
++			*uid = (uid_t)val % 100000;
++
++			vfree(buf);
++
++			if (*uid < SUSFS_UID_FILTER_MIN_UID ||
++				*uid > SUSFS_UID_FILTER_MAX_UID)
++				return -EINVAL;
++
++			return 0;
++		}
++
++		line = tmp;
++	}
++
++	vfree(buf);
++	return -ENOENT;
++}
++
++/*
++ * Parses the comma separated list of app package names, resolves the uid
++ * of every app and maps the uids into the given bitmap. The given string
++ * is modified while it is being parsed. If 'skip_failed' is true, apps
++ * whose uid cannot be resolved (already uninstalled) are skipped.
++ */
++static int susfs_parse_sus_path_app_names(char *app_str, unsigned long *bits, bool skip_failed) {
++	char *token = NULL;
++	char *saveptr = app_str;
++	uid_t uid = 0;
++	int ret;
++
++	while ((token = strsep(&saveptr, ",")) != NULL) {
++		token = strim(token);
++		if (*token == '\0') {
++			/* tolerate empty items, e.g. "com.foo,,com.bar" */
++			continue;
++		}
++
++		if (!susfs_is_valid_sus_path_app_name(token)) {
++			SUSFS_LOGE("invalid app name '%s'\n", token);
++			return -EINVAL;
++		}
++
++		ret = susfs_resolve_sus_path_app_uid(token, &uid);
++		if (ret) {
++			if (skip_failed)
++				continue;
++			return ret;
++		}
++
++		if (uid < SUSFS_UID_FILTER_MIN_UID || uid > SUSFS_UID_FILTER_MAX_UID) {
++			SUSFS_LOGE("the uid %u of the app '%s' is out of the allowed range [%d, %d]\n",
++						uid, token, SUSFS_UID_FILTER_MIN_UID,
++						SUSFS_UID_FILTER_MAX_UID);
++			if (!skip_failed)
++				return -EINVAL;
++			continue;
++		}
++
++		set_bit(uid - SUSFS_UID_FILTER_MIN_UID, bits);
++		SUSFS_LOGI("app_name '%s', uid '%u' is now added to sus_path_uid_filter_bitmap\n", token, uid);
++	}
++
++	return 0;
++}
++
++void susfs_set_sus_path_uid_filter(void __user **user_info) {
++	struct st_susfs_sus_path_uid_filter *info = NULL;
++	struct susfs_sus_path_uid_filter_bitmap *new_bitmap = NULL;
++	struct susfs_sus_path_uid_filter_bitmap *old_bitmap = NULL;
++	char *new_app_strings = NULL;
++	const struct cred *saved_cred = NULL;
++	size_t app_str_len = 0;
++	int err = 0;
++
++	info = kvmalloc(sizeof(*info), GFP_KERNEL | __GFP_ZERO);
++	if (!info) {
++		err = -ENOMEM;
++		goto out_copy_to_user;
++	}
++
++	if (copy_from_user(info, (struct st_susfs_sus_path_uid_filter __user*)*user_info, sizeof(*info))) {
++		err = -EFAULT;
++		goto out_copy_to_user;
++	}
++
++	/* the app names string must be null terminated within the buffer */
++	if (!memchr(info->app_strings, '\0', sizeof(info->app_strings))) {
++		SUSFS_LOGE("the app names string is not null terminated\n");
++		err = -EINVAL;
++		goto out_copy_to_user;
++	}
++
++	if (*info->app_strings == '\0') {
++		SUSFS_LOGE("the app names string cannot be empty\n");
++		err = -EINVAL;
++		goto out_copy_to_user;
++	}
++
++	app_str_len = strlen(info->app_strings);
++
++	new_app_strings = kvmalloc(app_str_len + 1, GFP_KERNEL | __GFP_ZERO);
++	if (!new_app_strings) {
++		err = -ENOMEM;
++		goto out_copy_to_user;
++	}
++	memcpy(new_app_strings, info->app_strings, app_str_len + 1);
++
++	new_bitmap = (struct susfs_sus_path_uid_filter_bitmap *)kzalloc(sizeof(*new_bitmap), GFP_KERNEL);
++	if (!new_bitmap) {
++		err = -ENOMEM;
++		goto out_free_new_app_strings;
++	}
++
++	/*
++	 * /data/system/packages.list cannot be read under the caller's own
++	 * selinux domain, so the cred is temporarily swapped to ksu_cred
++	 * while resolving uids - the same override_creds(ksu_cred) pattern
++	 * susfs_run_sus_path_loop() already uses in this file.
++	 */
++	saved_cred = override_creds(ksu_cred);
++
++	if (susfs_sus_path_uid_filter_set_before)
++		SUSFS_LOGI("renewing the sus path uid filter\n");
++	err = susfs_parse_sus_path_app_names(info->app_strings, new_bitmap->bits, true);
++
++	revert_creds(saved_cred);
++	saved_cred = NULL;
++
++	if (err)
++		goto out_free_new_bitmap;
++
++	/*
++	 * Publish the new bitmap and drop the old one. The mutex serializes
++	 * writers, readers are protected by RCU so they never see a
++	 * half-updated or freed bitmap.
++	 */
++	mutex_lock(&susfs_mutex_lock_sus_path_uid_filter);
++	old_bitmap = rcu_dereference_protected(sus_path_uid_filter_bitmap, lockdep_is_held(&susfs_mutex_lock_sus_path_uid_filter));
++	rcu_assign_pointer(sus_path_uid_filter_bitmap, new_bitmap);
++	new_bitmap = NULL;
++	kvfree(susfs_sus_path_app_strings);
++	susfs_sus_path_app_strings = new_app_strings;
++	new_app_strings = NULL;
++	susfs_sus_path_uid_filter_set_before = true;
++	mutex_unlock(&susfs_mutex_lock_sus_path_uid_filter);
++	synchronize_rcu();
++	kfree_rcu(old_bitmap, rcu);
++
++	SUSFS_LOGI("the sus path uid filter is set\n");
++	err = 0;
++
++out_free_new_bitmap:
++	if (new_bitmap)
++		kfree(new_bitmap);
++out_free_new_app_strings:
++	if (new_app_strings)
++		kvfree(new_app_strings);
++out_copy_to_user:
++	if (copy_to_user(&((struct st_susfs_sus_path_uid_filter __user*)*user_info)->err, &err, sizeof(err))) {
++		err = -EFAULT;
++	}
++	SUSFS_LOGI("CMD_SUSFS_SET_SUS_PATH_UID_FILTER -> ret: %d\n", err);
++	if (info)
++		kvfree(info);
++}
++
++/*
++ * Resolves the uids of the stored app package names again, so the filter
++ * stays up to date when apps are installed/uninstalled (a reinstalled app
++ * gets a new uid). Runs in its own thread because it needs the KSU
++ * selinux domain, which must not be applied to the calling process.
++ */
++static int susfs_sus_path_app_strings_worker(void *data) {
++	struct susfs_sus_path_uid_filter_bitmap *new_bitmap = NULL;
++	struct susfs_sus_path_uid_filter_bitmap *old_bitmap = NULL;
++	const struct cred *saved_cred = NULL;
++	char *app_strings = NULL;
++	size_t app_str_len = 0;
++	int ret = 0;
++
++	mutex_lock(&susfs_mutex_lock_sus_path_uid_filter);
++	if (susfs_sus_path_app_strings) {
++		app_str_len = strlen(susfs_sus_path_app_strings);
++		app_strings = kvmalloc(app_str_len + 1, GFP_KERNEL | __GFP_ZERO);
++		if (app_strings)
++			memcpy(app_strings, susfs_sus_path_app_strings, app_str_len + 1);
++	}
++	mutex_unlock(&susfs_mutex_lock_sus_path_uid_filter);
++
++	if (!app_strings)
++		goto out;
++
++	new_bitmap = (struct susfs_sus_path_uid_filter_bitmap *)kzalloc(sizeof(*new_bitmap), GFP_KERNEL);
++	if (!new_bitmap)
++		goto out;
++
++	saved_cred = override_creds(ksu_cred);
++	ret = susfs_parse_sus_path_app_names(app_strings, new_bitmap->bits, true);
++	revert_creds(saved_cred);
++	saved_cred = NULL;
++	if (ret)
++		goto out;
++
++	mutex_lock(&susfs_mutex_lock_sus_path_uid_filter);
++	old_bitmap = rcu_dereference_protected(sus_path_uid_filter_bitmap, lockdep_is_held(&susfs_mutex_lock_sus_path_uid_filter));
++	rcu_assign_pointer(sus_path_uid_filter_bitmap, new_bitmap);
++	new_bitmap = NULL;
++	mutex_unlock(&susfs_mutex_lock_sus_path_uid_filter);
++	synchronize_rcu();
++	kfree_rcu(old_bitmap, rcu);
++
++	SUSFS_LOGI("the uids of the sus path uid filter are resolved again\n");
++
++out:
++	if (new_bitmap)
++		kfree(new_bitmap);
++	if (app_strings)
++		kvfree(app_strings);
++	atomic_set(&susfs_sus_path_app_strings_running, 0);
++
++	return ret;
++}
++
++void susfs_parse_sus_path_app_strings(void) {
++	/* do not spawn a new thread if one is already running */
++	if (atomic_cmpxchg(&susfs_sus_path_app_strings_running, 0, 1))
++		return;
++
++	if (IS_ERR(kthread_run(susfs_sus_path_app_strings_worker, NULL, "susfs_spuid_appstr"))) {
++		atomic_set(&susfs_sus_path_app_strings_running, 0);
++		SUSFS_LOGE("failed to create the thread susfs_sus_path_app_strings\n");
++	}
++}
++
++/*
++ * Lockless lookup for the sus_path hiding path.
++ * Returns true if the uid is allow-listed and must still see the added
++ * sus paths (i.e. hiding does NOT apply to it).
++ *
++ * BACKPORT NOTE (matches upstream simonpunk/susfs4ksu commit
++ * "kernel: sus_path: Fix wrong logic for isolated process"): isolated /
++ * sandboxed process uids (>= 90000) must NOT be treated as automatically
++ * allowed - otherwise sus_path hiding would be bypassed for them.
++ */
++bool susfs_is_uid_allowed_for_sus_path(uid_t uid) {
++	struct susfs_sus_path_uid_filter_bitmap *bitmap;
++
++	if (uid >= 90000)
++		return false;
++
++	if (uid < SUSFS_UID_FILTER_MIN_UID ||
++		uid > SUSFS_UID_FILTER_MAX_UID)
++		return false;
++
++	rcu_read_lock();
++	bitmap = rcu_dereference(sus_path_uid_filter_bitmap);
++	if (likely(bitmap)) {
++		if (test_bit(uid - SUSFS_UID_FILTER_MIN_UID, bitmap->bits)) {
++			rcu_read_unlock();
++			return true;
++		}
++	}
++
++	rcu_read_unlock();
++	return false;
+ }
+ #endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+ 
+@@ -1559,19 +1945,6 @@ void susfs_init(void) {\
+ 	SUSFS_LOGI("susfs is initialized! version: " SUSFS_VERSION " \n");
+ }
+ 
+-#ifdef CONFIG_KSU_SUSFS_SUS_PATH
+-void susfs_set_sus_path_uid_filter(void __user **user_info) {
+-	int err = 0;
+-	if (copy_to_user(&((struct st_susfs_sus_path_uid_filter __user*)*user_info)->err, &err, sizeof(err))) {
+-		err = -EFAULT;
+-	}
+-	SUSFS_LOGI("CMD_SUSFS_SET_SUS_PATH_UID_FILTER -> ret: %d\n", err);
+-}
+-
+-void susfs_parse_sus_path_app_strings(void) {
+-}
+-#endif
+-
+ #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+ void susfs_set_priority_uid_filter(void __user **user_info) {
+ 	int err = 0;
+diff --git a/include/linux/susfs_def.h b/include/linux/susfs_def.h
+index a08842edbf55..cbe08c46ac16 100644
+--- a/include/linux/susfs_def.h
++++ b/include/linux/susfs_def.h
+@@ -2,6 +2,7 @@
+ #define KSU_SUSFS_DEF_H
+ 
+ #include <linux/bits.h>
++#include <linux/bitops.h>
+ #include <linux/string.h>
+ 
+ /********/
+@@ -37,6 +38,14 @@
+ 
+ #define SUSFS_APP_STR_BUF_SIZE 65536
+ 
++/* shared uid-filter range/bitmap macros (sus_path_uid_filter, priority_uid_filter)
++ * Only the uids within the app uid range (10000 - 19999) are supported.
++ */
++#define SUSFS_UID_FILTER_MIN_UID 10000
++#define SUSFS_UID_FILTER_MAX_UID 19999
++#define SUSFS_UID_FILTER_UID_NUM (SUSFS_UID_FILTER_MAX_UID - SUSFS_UID_FILTER_MIN_UID + 1)
++#define SUSFS_UID_FILTER_BITMAP_LEN BITS_TO_LONGS(SUSFS_UID_FILTER_UID_NUM)
++
+ #define SUSFS_MAX_LEN_PATHNAME 256 // 256 should address many paths already unless you are doing some strange experimental stuff, then set your own desired length
+ #define SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE 8192 // 8192 is enough I guess
+ #define SUSFS_ENABLED_FEATURES_SIZE 8192 // 8192 is enough I guess
+-- 
+2.98.0
+

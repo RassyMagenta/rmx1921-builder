@@ -1,0 +1,79 @@
+From e498c6e08559a4e312d3f92ee80d7efaf3185f04 Mon Sep 17 00:00:00 2001
+From: RassyMagenta <rassymagenta132@gmail.com>
+Date: Wed, 30 Dec 2026 15:25:11 +0700
+Subject: [PATCH 12/17] fs: susfs: log silent failure paths in
+ sus_path_uid_filter uid resolve
+
+susfs_resolve_sus_path_app_uid() had several failure paths (invalid
+packages.list size, short kernel_read, unparsable uid field, uid out
+of the allowed range, app not found) with no logging at all. Combined
+with susfs_parse_sus_path_app_names() calling it with skip_failed=true,
+a resolve failure for an allow-listed app silently leaves its uid out
+of the bitmap, with the command still reporting success ("the sus path
+uid filter is set", ret: 0) and no indication of what went wrong.
+
+Add SUSFS_LOGE calls at each failure point so set_sus_path_uid_filter
+can actually be diagnosed via dmesg.
+
+This is an original debugging change for RexxSU's own
+sus_path_uid_filter feature, not a backport of an upstream simonpunk
+patch.
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+---
+ fs/susfs.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/fs/susfs.c b/fs/susfs.c
+index ed6c2b76a285..ef204b227940 100644
+--- a/fs/susfs.c
++++ b/fs/susfs.c
+@@ -305,6 +305,7 @@ static int susfs_resolve_sus_path_app_uid(const char *app_name, uid_t *uid) {
+ 	size = i_size_read(file_inode(fp));
+ 	if (size <= 0 || size > (4 * 1024 * 1024)) {
+ 		filp_close(fp, NULL);
++		SUSFS_LOGE("packages.list has invalid size: %zu\n", size);
+ 		return -EFBIG;
+ 	}
+ 
+@@ -318,6 +319,7 @@ static int susfs_resolve_sus_path_app_uid(const char *app_name, uid_t *uid) {
+ 	ret = kernel_read(fp, buf, size, &pos);
+ 	filp_close(fp, NULL);
+ 	if (ret != (int)size) {
++		SUSFS_LOGE("short read on packages.list: got %d, expected %zu\n", ret, size);
+ 		vfree(buf);
+ 		return -EIO;
+ 	}
+@@ -353,6 +355,7 @@ static int susfs_resolve_sus_path_app_uid(const char *app_name, uid_t *uid) {
+ 
+ 		if (!strcmp(pkg_name, app_name)) {
+ 			if (kstrtoul(uid_str, 10, &val)) {
++				SUSFS_LOGE("failed to parse uid '%s' for app '%s'\n", uid_str, app_name);
+ 				vfree(buf);
+ 				return -EINVAL;
+ 			}
+@@ -362,8 +365,12 @@ static int susfs_resolve_sus_path_app_uid(const char *app_name, uid_t *uid) {
+ 			vfree(buf);
+ 
+ 			if (*uid < SUSFS_UID_FILTER_MIN_UID ||
+-				*uid > SUSFS_UID_FILTER_MAX_UID)
++				*uid > SUSFS_UID_FILTER_MAX_UID) {
++				SUSFS_LOGE("resolved uid '%u' for app '%s' is out of range [%d, %d]\n",
++							*uid, app_name, SUSFS_UID_FILTER_MIN_UID,
++							SUSFS_UID_FILTER_MAX_UID);
+ 				return -EINVAL;
++			}
+ 
+ 			return 0;
+ 		}
+@@ -372,6 +379,7 @@ static int susfs_resolve_sus_path_app_uid(const char *app_name, uid_t *uid) {
+ 	}
+ 
+ 	vfree(buf);
++	SUSFS_LOGE("app '%s' not found in packages.list\n", app_name);
+ 	return -ENOENT;
+ }
+ 
+-- 
+2.98.0
+

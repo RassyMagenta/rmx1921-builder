@@ -1,0 +1,78 @@
+From 3130e7eb69c1a6251caf6fde6009edb18abe2a11 Mon Sep 17 00:00:00 2001
+From: RassyMagenta <rassymagenta132@gmail.com>
+Date: Sun, 27 Dec 2026 21:18:56 +0700
+Subject: [PATCH 05/17] Kernelsu: forget
+
+test
+---
+ drivers/kernelsu/selinux/selinux.c | 24 ++++++++++++++++++++++++
+ drivers/kernelsu/selinux/selinux.h |  4 ++++
+ 2 files changed, 28 insertions(+)
+
+diff --git a/drivers/kernelsu/selinux/selinux.c b/drivers/kernelsu/selinux/selinux.c
+index 17b241644f30..5f86cf45f9a6 100644
+--- a/drivers/kernelsu/selinux/selinux.c
++++ b/drivers/kernelsu/selinux/selinux.c
+@@ -13,6 +13,10 @@
+ static u32 cached_su_sid __read_mostly = 0;
+ static u32 cached_zygote_sid __read_mostly = 0;
+ static u32 cached_init_sid __read_mostly = 0;
++#ifdef CONFIG_KSU_SUSFS
++u32 susfs_ksu_sid = 0;
++u32 susfs_priv_app_sid = 0;
++#endif
+ static u32 cached_adbd_sid __read_mostly = 0;
+ u32 ksu_file_sid __read_mostly = 0;
+ 
+@@ -165,6 +169,19 @@ void cache_sid(void)
+ 	} else {
+ 		pr_info("Cached ksu_file SID: %u\n", ksu_file_sid);
+ 	}
++
++#ifdef CONFIG_KSU_SUSFS
++#define KERNEL_PRIV_APP_DOMAIN "u:r:priv_app:s0:c512,c768"
++	err = security_secctx_to_secid(KERNEL_PRIV_APP_DOMAIN, strlen(KERNEL_PRIV_APP_DOMAIN), &susfs_priv_app_sid);
++	if (err) {
++		pr_warn("Failed to cache susfs_priv_app SID: %d\n", err);
++		susfs_priv_app_sid = 0;
++	} else {
++		pr_info("Cached susfs_priv_app SID: %u\n", susfs_priv_app_sid);
++	}
++
++	susfs_ksu_sid = cached_su_sid;
++#endif
+ }
+ 
+ /*
+@@ -211,6 +228,13 @@ bool is_ksu_domain(void)
+ 	return is_task_ksu_domain(current_cred());
+ }
+ 
++#ifdef CONFIG_KSU_SUSFS
++bool susfs_is_current_ksu_domain(void)
++{
++	return is_ksu_domain();
++}
++#endif
++
+ bool is_zygote(const struct cred *cred)
+ {
+ 	return is_sid_match(cred, cached_zygote_sid, ZYGOTE_CONTEXT);
+diff --git a/drivers/kernelsu/selinux/selinux.h b/drivers/kernelsu/selinux/selinux.h
+index e1fdb7e6dda9..34b17b58bf54 100644
+--- a/drivers/kernelsu/selinux/selinux.h
++++ b/drivers/kernelsu/selinux/selinux.h
+@@ -26,6 +26,10 @@ bool is_task_ksu_domain(const struct cred* cred);
+ 
+ bool is_ksu_domain();
+ 
++#ifdef CONFIG_KSU_SUSFS
++bool susfs_is_current_ksu_domain(void);
++#endif
++
+ bool is_zygote(const struct cred* cred);
+ 
+ bool is_init(const struct cred* cred);
+-- 
+2.98.0
+

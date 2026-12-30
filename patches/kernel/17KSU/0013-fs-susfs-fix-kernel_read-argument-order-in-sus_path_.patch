@@ -1,0 +1,65 @@
+From a965b85fa99f9a95766272ca21c006b96bf77f1f Mon Sep 17 00:00:00 2001
+From: RassyMagenta <rassymagenta132@gmail.com>
+Date: Wed, 30 Dec 2026 16:08:22 +0700
+Subject: [PATCH 13/17] fs: susfs: fix kernel_read() argument order in
+ sus_path_uid_filter
+
+This kernel's kernel_read() still has the pre-4.14 signature
+int kernel_read(struct file *, loff_t, char *, unsigned long)
+(see fs/exec.c), not the newer (file, buf, count, pos) order.
+
+susfs_resolve_sus_path_app_uid() called it as
+kernel_read(fp, buf, size, &pos), i.e. with the new-style argument
+order. Against the old prototype this silently reinterprets buf
+(a pointer) as the loff_t offset, size (an integer) as the char*
+addr, and &pos (a pointer) as the unsigned long count. The resulting
+garbage count, read as signed, is negative, so rw_verify_area()
+rejects it with -EINVAL before any actual read happens - the bug
+never crashes, it just makes every packages.list read fail.
+
+This is why set_sus_path_uid_filter always reported success
+(ret: 0, "the sus path uid filter is set") while never actually
+resolving any app's uid: the per-app uid lookup silently failed on
+every call, leaving the filter bitmap empty, so every uid >= 10000
+stayed hidden from sus_path regardless of the allow-list.
+
+fs/incfs/format.c already works around the same kernel_read() ABI
+difference in this tree with its own new_kernel_read() wrapper;
+here it's simpler to just call kernel_read() with the order it
+actually has.
+
+This is an original fix to RexxSU's own sus_path_uid_filter feature,
+not a backport of an upstream simonpunk patch.
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+---
+ fs/susfs.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/fs/susfs.c b/fs/susfs.c
+index ef204b227940..5c3fe1e03fc9 100644
+--- a/fs/susfs.c
++++ b/fs/susfs.c
+@@ -316,7 +316,18 @@ static int susfs_resolve_sus_path_app_uid(const char *app_name, uid_t *uid) {
+ 	}
+ 	buf[size] = '\0';
+ 
+-	ret = kernel_read(fp, buf, size, &pos);
++	/*
++	 * This kernel's kernel_read() still has the pre-4.14 signature
++	 * (file, offset, addr, count), not (file, buf, count, pos) - see
++	 * fs/exec.c. Calling it with the new-style argument order silently
++	 * reinterprets pointers as integers and vice versa; rw_verify_area()
++	 * then rejects the resulting (garbage) count with -EINVAL before any
++	 * actual read happens, so the mistake never crashes, it just always
++	 * fails. fs/incfs/format.c hit the same issue and works around it
++	 * with its own new_kernel_read() wrapper; here it's simpler to just
++	 * call kernel_read() with the order it actually has.
++	 */
++	ret = kernel_read(fp, pos, buf, size);
+ 	filp_close(fp, NULL);
+ 	if (ret != (int)size) {
+ 		SUSFS_LOGE("short read on packages.list: got %d, expected %zu\n", ret, size);
+-- 
+2.98.0
+

@@ -1,0 +1,147 @@
+From 94f2d468592299833bd863e4826c92aa1e44b007 Mon Sep 17 00:00:00 2001
+From: RassyMagenta <rassymagenta132@gmail.com>
+Date: Sun, 27 Dec 2026 21:06:27 +0700
+Subject: [PATCH 03/17] Kernelsu: wire up susfs
+
+testing
+---
+ drivers/kernelsu/Kconfig | 97 ++++++++++++++++++++++++++++++++++++++++
+ drivers/kernelsu/ksu.c   |  9 ++++
+ 2 files changed, 106 insertions(+)
+
+diff --git a/drivers/kernelsu/Kconfig b/drivers/kernelsu/Kconfig
+index 700552e703fd..947033e05338 100644
+--- a/drivers/kernelsu/Kconfig
++++ b/drivers/kernelsu/Kconfig
+@@ -123,4 +123,101 @@ config KSU_HEURISTIC_IN_TREE_BUILD
+ 	help
+ 	  Note: if youre building out-of-tree, configure by editing ksu.c #defines instead.
+ 
++config KSU_SUSFS
++	bool "SUSFS support"
++	depends on KSU
++	default n
++	help
++	  Enable SUSFS (fs/susfs.c in the main kernel tree) integration.
++	  Unlike BakaSU upstream, this is a plain feature flag here, not a
++	  hooking-method choice: RexxSU keeps its own manual/branch-link
++	  hook backend (KSU_HACK_ARM64_BRANCH_LINK / KSU_TAMPER_SYSCALL_TABLE)
++	  regardless of this option.
++	  The kernel-tree side of SUSFS must be patched in separately
++	  (fs/susfs.c, include/linux/susfs*.h and the relevant call sites).
++
++menu "KernelSU - SUSFS"
++	depends on KSU_SUSFS
++
++config KSU_SUSFS_SUS_PATH
++	bool "Enable to hide suspicious path"
++	depends on KSU_SUSFS
++	default y
++	help
++	  - Allow hiding the user-defined path and all its sub-paths from various system calls.
++	  - Effective only on zygote spawned user app process with uid >= 10000.
++
++config KSU_SUSFS_SUS_MOUNT
++	bool "Enable to hide suspicious mounts"
++	depends on KSU_SUSFS
++	default y
++	help
++	  - Assign fake mnt_id/mnt_group_id for ksu-made mounts until /sdcard is decrypted.
++	  - Hide sus mounts from /proc/self/[mounts|mountinfo|mountstat] for non-su processes.
++
++config KSU_SUSFS_SUS_KSTAT
++	bool "Enable to spoof suspicious kstat"
++	depends on KSU_SUSFS
++	default y
++	help
++	  - Allow spoofing the kstat of user-defined file/directory.
++	  - Effective only on zygote spawned user app process with uid >= 10000.
++
++config KSU_SUSFS_SPOOF_UNAME
++	bool "Enable to spoof uname"
++	depends on KSU_SUSFS
++	default y
++	help
++	  - Allow spoofing the string returned by uname syscall to a user-defined string.
++
++config KSU_SUSFS_ENABLE_LOG
++	bool "Enable logging susfs log to kernel"
++	depends on KSU_SUSFS
++	default y
++	help
++	  - Allow logging susfs log to kernel, uncheck to disable all susfs log.
++
++config KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
++	bool "Enable to hide ksu and susfs symbols from /proc/kallsyms"
++	depends on KSU_SUSFS
++	default n
++	help
++	  - Remove ksu and susfs symbols during compile time so they are hidden from /proc/kallsyms.
++
++config KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG
++	bool "Enable to spoof /proc/cmdline (non-gki)"
++	depends on KSU_SUSFS
++	default y
++	help
++	  - Spoof the output of /proc/cmdline with a user-defined buffer.
++	  - On this non-GKI 4.9 kernel this only takes over when the manager
++	    explicitly sets a spoof buffer; otherwise this kernel's own
++	    CONFIG_PROC_SPOOF_CMDLINE output is kept as-is.
++
++config KSU_SUSFS_OPEN_REDIRECT
++	bool "Enable to redirect a path to be opened with another path (experimental)"
++	depends on KSU_SUSFS
++	default y
++	help
++	  - Allow redirecting a target path to be opened with another user-defined path.
++	  - Effective only on processes with uid < 2000.
++
++config KSU_SUSFS_SUS_MAP
++	bool "Enable hiding some mmapped real files from different proc maps interfaces"
++	depends on KSU_SUSFS
++	default y
++	help
++	  - Allow hiding mmapped real files from /proc/<pid>/[maps|smaps|smaps_rollup|map_files|mem|pagemap]
++	  - Effective only on zygote spawned umounted user app process >= 10000.
++
++config KSU_SUSFS_PRIORITY_UID_FILTER
++	bool "Enable SUSFS priority UID filter"
++	depends on KSU_SUSFS
++	default y
++	help
++	  Hide configured application UIDs from getpriority, setpriority,
++	  ioprio_get, and ioprio_set for unprivileged app processes.
++
++endmenu
++
+ endmenu
+diff --git a/drivers/kernelsu/ksu.c b/drivers/kernelsu/ksu.c
+index f21f8a400b5d..c15956212af3 100644
+--- a/drivers/kernelsu/ksu.c
++++ b/drivers/kernelsu/ksu.c
+@@ -20,6 +20,10 @@
+ 
+ #include "kernel_includes.h"
+ 
++#ifdef CONFIG_KSU_SUSFS
++#include <linux/susfs.h>
++#endif
++
+ #if LINUX_VERSION_CODE >= KERNEL_VERSION(5, 10, 0) && defined(MODULE)
+ #define SAMSUNG_EL2_WORKAROUND
+ #define LSM_USES_BRANCH_LINK
+@@ -305,6 +309,11 @@ static int __init kernelsu_init(void)
+ #endif
+ 
+ 	ksu_lsm_hook_init();
++
++#ifdef CONFIG_KSU_SUSFS
++	susfs_init();
++#endif
++
+ 	return 0;
+ }
+ 
+-- 
+2.98.0
+

@@ -1,0 +1,73 @@
+From 5cbf07cad1c4f9f2463753fa01641f8b4e91a505 Mon Sep 17 00:00:00 2001
+From: RassyMagenta <rassymagenta132@gmail.com>
+Date: Thu, 31 Dec 2026 09:02:52 +0700
+Subject: [PATCH 16/17] Kernelsu: susfs: wiring  function
+
+---
+ drivers/kernelsu/feature/kernel_umount.c | 22 ++++++++++++++++++++++
+ drivers/kernelsu/runtime/boot_event.c    |  5 +++++
+ 2 files changed, 27 insertions(+)
+
+diff --git a/drivers/kernelsu/feature/kernel_umount.c b/drivers/kernelsu/feature/kernel_umount.c
+index ad4c3295f213..8e1db4aa0aa9 100644
+--- a/drivers/kernelsu/feature/kernel_umount.c
++++ b/drivers/kernelsu/feature/kernel_umount.c
+@@ -1,3 +1,8 @@
++#ifdef CONFIG_KSU_SUSFS
++#include <linux/workqueue.h>
++extern struct work_struct susfs_extra_works;
++#endif
++
+ static bool ksu_kernel_umount_enabled __read_mostly = true;
+ 
+ static int kernel_umount_feature_get(u64 *value)
+@@ -104,6 +109,12 @@ static inline int ksu_handle_umount(struct cred *new, const struct cred *old)
+ 		pr_info("handle umount ignore non zygote child: %d\n", current->pid);
+ 		return 0;
+ 	}
++#ifdef CONFIG_KSU_SUSFS
++	// susfs marks the process even when there is nothing to umount
++	if (!ksu_kernel_umount_enabled || !ksu_module_mounted)
++		goto susfs_mark;
++#endif
++
+ 	// umount the target mnt
+ 	pr_info("handle umount for uid: %d, pid: %d\n", new_uid, current->pid);
+ 
+@@ -122,6 +133,17 @@ static inline int ksu_handle_umount(struct cred *new, const struct cred *old)
+ 
+ 	revert_creds(saved);
+ 
++#ifdef CONFIG_KSU_SUSFS
++susfs_mark:
++	// must stay after the umount loop: once marked, __lookup_mnt() skips
++	// sus mounts and try_umount() would no longer find them
++	susfs_set_current_proc_umounted();
++#ifdef CONFIG_SUSFS_DEBUG
++	pr_info("susfs_debug: marked umounted, uid: %d, pid: %d\n", new_uid, current->pid);
++#endif
++	schedule_work(&susfs_extra_works);
++#endif
++
+ 	return 0;
+ }
+ 
+diff --git a/drivers/kernelsu/runtime/boot_event.c b/drivers/kernelsu/runtime/boot_event.c
+index 12fe9c709342..18165baabd3b 100644
+--- a/drivers/kernelsu/runtime/boot_event.c
++++ b/drivers/kernelsu/runtime/boot_event.c
+@@ -13,6 +13,11 @@ void on_post_fs_data(void)
+ 
+ 	ksu_load_allow_list();
+ 
++#ifdef CONFIG_KSU_SUSFS
++	// stops tagging ksu mounts as sus once /data/media/0/Android is opened
++	susfs_start_sdcard_monitor_fn();
++#endif
++
+ 	// Sanity check for safe mode only needs early-boot input samples.
+ 	ksu_stop_input_hook_runtime();
+ 
+-- 
+2.98.0
+

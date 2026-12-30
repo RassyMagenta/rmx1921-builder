@@ -1,0 +1,477 @@
+From 8bae6abea77878d791a8d0e6b4f31b86f75f889f Mon Sep 17 00:00:00 2001
+From: simonpunk <simonpunk2016@gmail.com>
+Date: Tue, 29 Dec 2026 12:39:08 +0700
+Subject: [PATCH 09/17] kernel & KernelSU: Refactor
+ KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS (compile-time symbol strip)
+
+BACKPORT of simonpunk/susfs4ksu upstream commits (combined, adapted to
+kernel 4.9 non-GKI / RexxSU):
+- patch 0012 "kernel & KernelSU: Refactor KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS"
+- patch 0014 "kernel: symbol_hide: Fix mistakenly hiding legit symbols"
+  (exact strcmp match instead of strncmp prefix match)
+- patch 0015 "kernel: symbol_hide: update symbol list"
+
+Moves ksu/susfs symbol hiding from runtime filtering in
+kernel/kallsyms.c s_show() (CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS,
+already present in this tree with the old susfs_starts_with() prefix
+filter) to compile-time removal in scripts/kallsyms.c, so the symbols
+never exist in the kallsyms table at all, not just hidden on read.
+
+BACKPORT NOTES (4.9 non-GKI / RexxSU):
+- This tree's scripts/kallsyms.c (older, pre-GKI version) has no
+  is_ignored_symbol() hook that upstream's 5.10 GKI scripts/kallsyms.c
+  has. The equivalent check is added directly in read_symbol(), the
+  single place in this version where a symbol can be dropped before it
+  enters the table.
+- The upstream symbol list is specific to official KernelSU's internal
+  naming and does not match RexxSU (confirmed by grep: RexxSU has no
+  g_watch, allowlist_mutex, ksu_track_throne_tw_func, backup_sepolicy,
+  fake_status, etc). The list below is built from this tree's own
+  build output (System.map / nm -n vmlinux of an actual RexxSU build),
+  not from upstream's names, per the exact-match (strcmp) scheme patch
+  0014 fixes upstream to use (not the original prefix/strncmp scheme,
+  which over-matched: e.g. "ksu" is a substring of unrelated symbols
+  like chksum_*, skb_checksum, nf_ip_checksum, rmnet_map_checksum_*).
+- A handful of entries are compiler-disambiguated static locals with a
+  numeric suffix (e.g. ksu_supercall_handle_ioctl._rs.47,
+  ksu_event_queue_init.__key.60). These suffixes are assigned by the
+  compiler/linker and are not guaranteed stable across toolchain
+  changes or unrelated source changes elsewhere in the kernel. If
+  hiding silently stops covering one of these after a rebuild,
+  regenerate the symbol list from a fresh System.map and update this
+  list - this is a limitation of upstream's own exact-match design,
+  not specific to this backport.
+- This list must be regenerated whenever RexxSU/susfs source is
+  updated (renamed/added/removed symbols), or the toolchain/LTO/
+  optimization level changes, since those can change which symbols
+  exist or whether a static function gets inlined away.
+- CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS already exists in
+  drivers/kernelsu/Kconfig with help text already describing the
+  compile-time behavior; only the actual mechanism is changed here,
+  no Kconfig edit needed.
+
+Signed-off-by: simonpunk <simonpunk2016@gmail.com>
+---
+ kernel/kallsyms.c       |  31 ----
+ scripts/kallsyms.c      | 317 +++++++++++++++++++++++++++++++++++++++-
+ scripts/link-vmlinux.sh |   4 +
+ 3 files changed, 320 insertions(+), 32 deletions(-)
+
+diff --git a/kernel/kallsyms.c b/kernel/kallsyms.c
+index e09d89305d40..a68a3dd65d4a 100644
+--- a/kernel/kallsyms.c
++++ b/kernel/kallsyms.c
+@@ -23,9 +23,6 @@
+ #include <linux/slab.h>
+ #include <linux/filter.h>
+ #include <linux/compiler.h>
+-#ifdef CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
+-#include <linux/susfs_def.h>
+-#endif /* #ifdef CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS */
+ 
+ /*
+  * These will be re-linked against their real values
+@@ -607,36 +604,8 @@ static int s_show(struct seq_file *m, void *p)
+ 		seq_printf(m, "%pK %c %s\t[%s]\n", (void *)iter->value,
+ 			   type, iter->name, iter->module_name);
+ 	} else
+-#ifndef CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
+ 		seq_printf(m, "%pK %c %s\n", (void *)iter->value,
+ 			   iter->type, iter->name);
+-#else
+-	{
+-		if (susfs_starts_with(iter->name, "ksu_") ||
+-			susfs_starts_with(iter->name, "__ksu_") ||
+-			susfs_starts_with(iter->name, "susfs_") ||
+-			susfs_starts_with(iter->name, "ksud") ||
+-			susfs_starts_with(iter->name, "is_ksu_") ||
+-			susfs_starts_with(iter->name, "is_manager_") ||
+-			susfs_starts_with(iter->name, "escape_to_") ||
+-			susfs_starts_with(iter->name, "setup_selinux") ||
+-			susfs_starts_with(iter->name, "track_throne") ||
+-			susfs_starts_with(iter->name, "on_post_fs_data") ||
+-			susfs_starts_with(iter->name, "try_umount") ||
+-			susfs_starts_with(iter->name, "kernelsu") ||
+-			susfs_starts_with(iter->name, "__initcall__kmod_kernelsu") ||
+-			susfs_starts_with(iter->name, "apply_kernelsu") ||
+-			susfs_starts_with(iter->name, "handle_sepolicy") ||
+-			susfs_starts_with(iter->name, "getenforce") ||
+-			susfs_starts_with(iter->name, "setenforce") ||
+-			susfs_starts_with(iter->name, "is_zygote"))
+-		{
+-			return 0;
+-		}
+-		seq_printf(m, "%pK %c %s\n", (void *)iter->value,
+-			   iter->type, iter->name);
+-	}
+-#endif
+ 	return 0;
+ }
+ 
+diff --git a/scripts/kallsyms.c b/scripts/kallsyms.c
+index 6402b0d36291..1bb446bce83f 100644
+--- a/scripts/kallsyms.c
++++ b/scripts/kallsyms.c
+@@ -64,6 +64,316 @@ static int all_symbols = 0;
+ static int absolute_percpu = 0;
+ static char symbol_prefix_char = '\0';
+ static int base_relative = 0;
++static int ksu_susfs_symbol_hide = 0;
++
++/*
++ * KernelSU / susfs symbols removed from the kallsyms table at build time so
++ * they never show up in /proc/kallsyms. Matched by exact name (not prefix),
++ * generated from this tree's own build (RexxSU, kernel 4.9), not copied from
++ * upstream KernelSU's symbol names, which differ structurally from RexxSU.
++ */
++static const char * const ksu_susfs_hidden_symbols[] = {
++	"susfs_alloc_non_unshare_ksu_vfsmnt",
++	"susfs_get_non_sus_mnt_id_from_mnt",
++	"susfs_get_non_sus_vfsmnt_from_vfsmnt",
++	"susfs_alloc_unshare_ksu_vfsmnt",
++	"susfs_show_vfsmnt",
++	"susfs_show_mountinfo",
++	"susfs_show_vfsstat",
++	"susfs_add_sus_path",
++	"susfs_add_sus_path_loop",
++	"susfs_is_inode_sus_path",
++	"susfs_get_data_path",
++	"susfs_set_hide_sus_mnts_for_non_su_procs",
++	"susfs_add_sus_kstat",
++	"susfs_mark_inode_sus_kstat",
++	"susfs_update_sus_kstat",
++	"susfs_sus_kstat_spoof_generic_fillattr",
++	"susfs_sus_kstat_spoof_show_map_vma",
++	"susfs_sus_kstat_spoof_vfs_statfs",
++	"susfs_sus_kstat_spoof_inotify_fdinfo",
++	"susfs_sus_kstat_spoof_proc_fd_seq_show",
++	"susfs_set_uname",
++	"susfs_spoof_uname",
++	"susfs_enable_log",
++	"susfs_set_cmdline_or_bootconfig",
++	"susfs_spoof_cmdline_or_bootconfig",
++	"susfs_add_open_redirect",
++	"susfs_open_redirect_spoof_do_sys_openat",
++	"susfs_open_redirect_spoof_vfs_readlink",
++	"susfs_open_redirect_spoof_do_proc_readlink",
++	"susfs_open_redirect_spoof_show_map_vma_srcu",
++	"susfs_add_sus_map",
++	"susfs_set_avc_log_spoofing",
++	"susfs_get_enabled_features",
++	"susfs_show_variant",
++	"susfs_show_version",
++	"susfs_start_sdcard_monitor_fn",
++	"susfs_sdcard_monitor_fn",
++	"susfs_init",
++	"susfs_run_extra_works",
++	"susfs_set_sus_path_uid_filter",
++	"susfs_parse_sus_path_app_strings",
++	"susfs_set_priority_uid_filter",
++	"susfs_parse_priority_app_strings",
++	"susfs_add_sus_avd_allowed_by_type",
++	"susfs_add_sus_type",
++	"susfs_sdcard_cleanup_fn",
++	"susfs_handle_sdcard_event_compat",
++	"susfs_is_inode_sus_kstat",
++	"susfs_fake_qstr_name",
++	"susfs_srcu_open_redirect_srcu_data",
++	"susfs_srcu_sus_path_loop_srcu_data",
++	"susfs_is_log_enabled",
++	"susfs_mutex_lock_sus_path",
++	"susfs_mutex_lock_sus_kstat",
++	"susfs_srcu_open_redirect",
++	"susfs_mutex_lock_open_redirect",
++	"susfs_is_sdcard_android_data_not_decrypted",
++	"susfs_srcu_sus_path_loop",
++	"susfs_is_hide_sus_mnts_for_non_su_procs_enabled",
++	"susfs_is_uname_spoof_buffer_set",
++	"susfs_uname_seqlock",
++	"susfs_is_fake_cmdline_or_bootconfig_buffer_set",
++	"susfs_fake_cmdline_or_bootconfig_seqlock",
++	"susfs_is_avc_log_spoofing_enabled",
++	"susfs_extra_works",
++	"susfs_ksu_sid",
++	"susfs_priv_app_sid",
++	"susfs_is_current_ksu_domain",
++	"ksu_slow_avc_audit",
++	"ksu_get_app_profile",
++	"ksu_set_app_profile",
++	"ksu_uid_policy_changed",
++	"ksu_uid_policy_notify",
++	"__ksu_is_allow_uid",
++	"ksu_is_uid_granted_root",
++	"__ksu_is_allow_uid_for_current",
++	"ksu_uid_should_umount",
++	"ksu_put_app_profile",
++	"ksu_get_uid_policy_snapshot",
++	"ksu_uid_policy_generation",
++	"ksu_get_root_profile",
++	"ksu_put_root_profile",
++	"ksu_get_allow_list",
++	"ksu_persistent_allow_list",
++	"ksu_load_allow_list",
++	"ksu_prune_allowlist",
++	"ksu_unregister_feature_handler",
++	"ksu_get_feature",
++	"ksu_set_feature",
++	"ksu_feature_is_forced",
++	"ksu_feature_apply_forced",
++	"ksu_uid_policy_get_snapshot",
++	"ksu_uid_policy_get_event_fd",
++	"ksu_set_manager_appid",
++	"track_throne",
++	"track_throne.label",
++	"ksu_supercall_handle_ioctl",
++	"ksu_supercall_handle_ioctl._rs",
++	"ksu_supercall_handle_ioctl._rs.47",
++	"ksu_is_su_session_fd",
++	"ksu_supercall_cleanup_state",
++	"ksu_install_fd",
++	"ksu_install_fd_with_permissions",
++	"ksu_install_su_fd",
++	"ksu_handle_sys_reboot",
++	"ksu_install_file_wrapper",
++	"ksu_create_file_wrapper",
++	"ksu_event_queue_init",
++	"ksu_event_queue_init.__key",
++	"ksu_event_queue_init.__key.60",
++	"ksu_event_queue_destroy",
++	"ksu_event_queue_push",
++	"ksu_event_queue_drop",
++	"ksu_event_queue_read",
++	"ksu_event_queue_poll",
++	"ksu_event_queue_close",
++	"ksu_event_queue_has_data",
++	"ksu_should_destroy_context",
++	"ksu_selinux_hide_init_thread",
++	"ksu_handle_faccessat",
++	"ksu_handle_stat",
++	"ksu_handle_sys_execve",
++	"ksu_handle_sys_execveat",
++	"ksu_handle_execveat",
++	"ksu_legacy_execve_sucompat",
++	"ksu_sulog_is_enabled",
++	"ksu_sulog_fd_init",
++	"ksu_sulog_fd_exit",
++	"ksu_sulog_fd_lock",
++	"ksu_sulog_fd_active",
++	"ksu_handle_newfstat_ret",
++	"ksu_handle_fstat64_ret",
++	"ksu_is_fastbootd_requested",
++	"ksu_is_safe_mode",
++	"ksu_is_safe_mode.already_checked",
++	"ksu_sulog_capture_root_execve",
++	"ksu_sulog_capture",
++	"ksu_sulog_capture_sucompat",
++	"ksu_sulog_emit_pending",
++	"ksu_sulog_emit_grant_root",
++	"ksu_sulog_get_queue",
++	"ksu_install_sulog_fd",
++	"setup_ksu_cred",
++	"is_task_ksu_domain",
++	"is_ksu_domain",
++	"ksu_type",
++	"ksu_attribute",
++	"ksu_permissive",
++	"ksu_enforce",
++	"ksu_typeattribute",
++	"ksu_exists",
++	"ksu_allow",
++	"ksu_deny",
++	"ksu_auditallow",
++	"ksu_dontaudit",
++	"ksu_allowxperm",
++	"ksu_auditallowxperm",
++	"ksu_dontauditxperm",
++	"ksu_type_transition",
++	"ksu_type_change",
++	"ksu_type_member",
++	"ksu_genfscon",
++	"apply_kernelsu_rules",
++	"apply_kernelsu_rules_fn",
++	"ksu_sha256",
++	"anon_ksu_ioctl",
++	"anon_ksu_release",
++	"anon_ksu_fops",
++	"ksu_wrapper_llseek",
++	"ksu_wrapper_read",
++	"ksu_wrapper_write",
++	"ksu_wrapper_read_iter",
++	"ksu_wrapper_write_iter",
++	"ksu_wrapper_iterate",
++	"ksu_wrapper_iterate_shared",
++	"ksu_wrapper_poll",
++	"ksu_wrapper_unlocked_ioctl",
++	"ksu_wrapper_compat_ioctl",
++	"ksu_wrapper_mmap",
++	"ksu_wrapper_flush",
++	"ksu_wrapper_release",
++	"ksu_wrapper_fasync",
++	"ksu_wrapper_lock",
++	"ksu_wrapper_sendpage",
++	"ksu_wrapper_get_unmapped_area",
++	"ksu_wrapper_flock",
++	"ksu_wrapper_splice_write",
++	"ksu_wrapper_splice_read",
++	"ksu_wrapper_setlease",
++	"ksu_wrapper_fallocate",
++	"ksu_wrapper_show_fdinfo",
++	"ksu_wrapper_copy_file_range",
++	"ksu_wrapper_open",
++	"ksu_wrapper_d_release",
++	"ksu_wrapper_d_dname",
++	"ksu_add_shit_to_list",
++	"ksu_sel_open_handle_status",
++	"ksu_selinux_transaction_write",
++	"ksu_selinux_transaction_write._rs",
++	"ksu_hack_lsm_slot",
++	"ksu_bruteforce_lsm_slot",
++	"ksu_slow_avc_audit_handler_3",
++	"__ksu_is_allow_uid_copy",
++	"ksyscall_execve_ksud",
++	"do_ksu_adb_root_execve",
++	"do_ksu_sulog_emit_sucompat_pre",
++	"do_ksu_sulog_emit_sucompat_post",
++	"ksu_sulog_read",
++	"ksu_sulog_poll",
++	"ksu_sulog_release",
++	"ksu_task_fix_setuid",
++	"ksu_inode_rename",
++	"ksu_setprocattr_new",
++	"ksu_hide_setprocattr_inline._rs",
++	"ksu_inode_setxattr_legacy",
++	"ksu_hide_setxattr_inline._rs",
++	"ksu_file_permission",
++	"ksu_restore_file_permission",
++	"ksu_bprm_set_creds",
++	"ksu_restore_bprm_set_creds",
++	"ksu_rename_observer_slow",
++	"ksu_grab_data_system_inode",
++	"ksu_install_rc_hook",
++	"ksu_install_rc_hook.rc_hooked",
++	"ksu_hook_watchdog",
++	"ksu_hook_watchdog.tries",
++	"ksu_ioctl_handlers",
++	"ksu_file_wrapper_inode_fops",
++	"ksu_file_wrapper_d_ops",
++	"ksu_adb_root_handler",
++	"ksu_rc_len",
++	"ksu_rc_pos",
++	"ksu_sulog_fops",
++	"ksu_allowlist_init",
++	"ksu_app_profile_init",
++	"ksu_register_feature_handler",
++	"ksu_feature_init",
++	"ksu_throne_tracker_init",
++	"ksu_supercall_dump_commands",
++	"ksu_supercalls_init",
++	"ksu_file_wrapper_init",
++	"ksu_module_blacklist_init",
++	"ksu_adb_root_init",
++	"ksu_kernel_umount_init",
++	"ksu_selinux_hide_init",
++	"ksu_shell_su_adb_only_init",
++	"ksu_sucompat_init",
++	"ksu_sulog_init",
++	"ksu_sulog_events_init",
++	"ksu_ksud_init",
++	"kernelsu_init",
++	"__initcall_kernelsu_init6",
++	"ksu_allowlist_exit",
++	"ksu_feature_exit",
++	"ksu_throne_tracker_exit",
++	"ksu_supercalls_exit",
++	"ksu_module_blacklist_exit",
++	"ksu_adb_root_exit",
++	"ksu_kernel_umount_exit",
++	"ksu_selinux_hide_exit",
++	"ksu_shell_su_adb_only_exit",
++	"ksu_sucompat_exit",
++	"ksu_sulog_exit",
++	"ksu_sulog_events_exit",
++	"ksu_boot_completed",
++	"ksu_file_sid",
++	"ksu_fake_status_page",
++	"ksu_sulog_enabled",
++	"ksu_module_mounted",
++	"ksu_vfs_read_hook",
++	"ksu_kernel_umount_enabled",
++	"ksu_adb_root",
++	"ksu_hide_type_list",
++	"ksu_hide_rule_list",
++	"ksu_selinux_hide_hazptr_slot",
++	"ksu_selinux_hide_enabled",
++	"ksu_shell_su_adb_only",
++	"ksu_su_compat_enabled",
++	"ksu_input_hook",
++	"ksu_uid_policy_mutex",
++	"ksu_manager_appid",
++	"ksu_cred",
++	"ksu_uid_policy_get_event_fd.__key",
++	"ksuver_override",
++	"ksuflags_override",
++	NULL
++};
++
++static int is_ksu_susfs_hidden_symbol(const char *name)
++{
++	const char * const *p;
++
++	if (!ksu_susfs_symbol_hide)
++		return 0;
++
++	for (p = ksu_susfs_hidden_symbols; *p; p++)
++		if (!strcmp(name, *p))
++			return 1;
++
++	return 0;
++}
+ 
+ int token_profit[0x10000];
+ 
+@@ -77,7 +387,7 @@ static void usage(void)
+ 	fprintf(stderr, "Usage: kallsyms [--all-symbols] "
+ 			"[--symbol-prefix=<prefix char>] "
+ 			"[--page-offset=<CONFIG_PAGE_OFFSET>] "
+-			"[--base-relative] < in.map > out.S\n");
++			"[--base-relative] [--ksu-susfs-symbol-hide] < in.map > out.S\n");
+ 	exit(1);
+ }
+ 
+@@ -164,6 +474,9 @@ static int read_symbol(FILE *in, struct sym_entry *s)
+ 	/* exclude s390 kasan local symbols */
+ 	else if (!strncmp(sym, ".LASANPC", 8))
+ 		return -1;
++	/* KernelSU / susfs symbols, removed at kallsyms generation time */
++	else if (is_ksu_susfs_hidden_symbol(sym))
++		return -1;
+ 
+ 	/* include the type field in the symbol name, so that it gets
+ 	 * compressed together */
+@@ -759,6 +1072,8 @@ int main(int argc, char **argv)
+ 		for (i = 1; i < argc; i++) {
+ 			if(strcmp(argv[i], "--all-symbols") == 0)
+ 				all_symbols = 1;
++			else if (strcmp(argv[i], "--ksu-susfs-symbol-hide") == 0)
++				ksu_susfs_symbol_hide = 1;
+ 			else if (strcmp(argv[i], "--absolute-percpu") == 0)
+ 				absolute_percpu = 1;
+ 			else if (strncmp(argv[i], "--symbol-prefix=", 16) == 0) {
+diff --git a/scripts/link-vmlinux.sh b/scripts/link-vmlinux.sh
+index 7e03abd837d1..a35e49840de4 100644
+--- a/scripts/link-vmlinux.sh
++++ b/scripts/link-vmlinux.sh
+@@ -222,6 +222,10 @@ kallsyms()
+ 		kallsymopt="${kallsymopt} --all-symbols"
+ 	fi
+ 
++	if [ -n "${CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS}" ]; then
++		kallsymopt="${kallsymopt} --ksu-susfs-symbol-hide"
++	fi
++
+ 	if [ -n "${CONFIG_KALLSYMS_ABSOLUTE_PERCPU}" ]; then
+ 		kallsymopt="${kallsymopt} --absolute-percpu"
+ 	fi
+-- 
+2.98.0
+

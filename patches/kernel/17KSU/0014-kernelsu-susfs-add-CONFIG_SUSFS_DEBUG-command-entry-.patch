@@ -1,0 +1,627 @@
+From 9dbe5837be8cab935ff384f78b4580d5161dc95b Mon Sep 17 00:00:00 2001
+From: RassyMagenta <rassymagenta132@gmail.com>
+Date: Thu, 31 Dec 2026 08:16:13 +0700
+Subject: [PATCH 14/17] kernelsu: susfs: add CONFIG_SUSFS_DEBUG command-entry
+ tracing
+
+Add a new Kconfig option, SUSFS_DEBUG, independent of the existing
+runtime KSU_SUSFS_ENABLE_LOG toggle. When enabled it defines
+SUSFS_LOGD, an unconditional pr_info entry trace (not gated by the
+susfs_is_log_enabled static branch), redefines SUSFS_LOGI/SUSFS_LOGE
+to also print unconditionally in debug builds, and adds
+SUSFS_FAIL()/SUSFS_DONE() tracing to every failure path and command
+handler in fs/susfs.c (add_sus_path, add_sus_path_loop,
+set_sus_path_uid_filter, set_hide_sus_mnts_for_non_su_procs,
+add_sus_kstat, update_sus_kstat, set_uname, enable_log,
+set_cmdline_or_bootconfig, add_open_redirect, add_sus_map,
+set_avc_log_spoofing, get_enabled_features, show_variant,
+show_version, set_priority_uid_filter), so a failing command's exact
+line and reason show up in dmesg instead of only a bare ret code.
+
+Each trace is placed after its function's local declaration block,
+not before, since this kernel builds with -std=gnu89 and
+-Wdeclaration-after-statement (see Makefile).
+
+Fixes a dangling-if in the set_cmdline_or_bootconfig OOM path: a
+brace-less 'if (copy_to_user(...)) err = -EFAULT;' only governed that
+assignment, so the following SUSFS_FAIL("copy_to_user failed") fired
+unconditionally on every OOM failure regardless of whether
+copy_to_user actually failed. Wrapped in braces so it only fires on a
+genuine copy_to_user failure.
+
+Meant for development only - keep SUSFS_DEBUG disabled on release
+builds, it's noisy and always-on regardless of enable_log.
+
+This is an original debugging aid, not a backport of any upstream
+simonpunk patch.
+
+Co-Authored-By: Claude Sonnet 5 <noreply@anthropic.com>
+---
+ drivers/kernelsu/Kconfig |  10 +++
+ fs/susfs.c               | 142 +++++++++++++++++++++++++++++++++++++--
+ 2 files changed, 148 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/kernelsu/Kconfig b/drivers/kernelsu/Kconfig
+index 947033e05338..70ce76b14cff 100644
+--- a/drivers/kernelsu/Kconfig
++++ b/drivers/kernelsu/Kconfig
+@@ -177,6 +177,16 @@ config KSU_SUSFS_ENABLE_LOG
+ 	help
+ 	  - Allow logging susfs log to kernel, uncheck to disable all susfs log.
+ 
++config SUSFS_DEBUG
++	bool "Enable verbose susfs debug tracing"
++	depends on KSU_SUSFS
++	default n
++	help
++	  - Adds unconditional entry-point trace logging (SUSFS_LOGD) to every
++	    susfs command handler in fs/susfs.c, independent of the runtime
++	    enable_log toggle. For development/debugging only: noisy, keep
++	    disabled on release builds.
++
+ config KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS
+ 	bool "Enable to hide ksu and susfs symbols from /proc/kallsyms"
+ 	depends on KSU_SUSFS
+diff --git a/fs/susfs.c b/fs/susfs.c
+index 5c3fe1e03fc9..ac10b40d3d50 100644
+--- a/fs/susfs.c
++++ b/fs/susfs.c
+@@ -41,6 +41,29 @@ DEFINE_STATIC_KEY_TRUE(susfs_is_log_enabled);
+ #define SUSFS_LOGE(fmt, ...) 
+ #endif
+ 
++#ifdef CONFIG_SUSFS_DEBUG
++/*
++ * Unlike SUSFS_LOGI/LOGE, this is NOT gated by the runtime enable_log
++ * toggle (susfs_is_log_enabled) - it's compile-time only, meant for
++ * tracing every susfs command invocation during development.
++ */
++#define SUSFS_LOGD(fmt, ...) pr_info("susfs_debug:[%u][%d][%s] " fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__)
++#else
++#define SUSFS_LOGD(fmt, ...)
++#endif
++
++#ifdef CONFIG_SUSFS_DEBUG
++/* debug build: show every susfs message even if enable_log is off */
++#undef SUSFS_LOGI
++#undef SUSFS_LOGE
++#define SUSFS_LOGI(fmt, ...) SUSFS_LOGD(fmt, ##__VA_ARGS__)
++#define SUSFS_LOGE(fmt, ...) pr_err("susfs_debug:[%u][%d][%s] FAIL line %d: " fmt, current_uid().val, current->pid, __func__, __LINE__, ##__VA_ARGS__)
++#endif
++
++/* errors that have no SUSFS_LOGE of their own */
++#define SUSFS_FAIL(err, why) SUSFS_LOGD("FAIL line %d: %s, err=%d\n", __LINE__, why, (int)(err))
++#define SUSFS_DONE(err) SUSFS_LOGD("%s ret=%d\n", (err) ? "FAILED" : "OK", (int)(err))
++
+ /* sus_path */
+ #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+ DEFINE_STATIC_SRCU(susfs_srcu_sus_path_loop);
+@@ -56,9 +79,13 @@ void susfs_add_sus_path(void __user **user_info) {
+ 
+ 	if (copy_from_user(&info, (struct st_susfs_sus_path __user*)*user_info, sizeof(info))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_from_user failed");
+ 		goto out_copy_to_user;
+ 	}
+ 
++	SUSFS_LOGD("input: path='%.*s'\n",
++		   (int)sizeof(info.target_pathname), info.target_pathname);
++
+ 	info.err = kern_path(info.target_pathname, LOOKUP_FOLLOW, &path);
+ 	if (info.err) {
+ 		SUSFS_LOGE("failed opening file '%s'\n", info.target_pathname);
+@@ -96,8 +123,10 @@ void susfs_add_sus_path(void __user **user_info) {
+ out_copy_to_user:
+ 	if (copy_to_user(&((struct st_susfs_sus_path __user*)*user_info)->err, &info.err, sizeof(info.err))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_to_user failed");
+ 	}
+ 	SUSFS_LOGI("CMD_SUSFS_ADD_SUS_PATH -> ret: %d\n", info.err);
++	SUSFS_DONE(info.err);
+ }
+ 
+ void susfs_add_sus_path_loop(void __user **user_info) {
+@@ -106,9 +135,13 @@ void susfs_add_sus_path_loop(void __user **user_info) {
+ 
+ 	if (copy_from_user(&info, (struct st_susfs_sus_path __user*)*user_info, sizeof(info))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_from_user failed");
+ 		goto out_copy_to_user;
+ 	}
+ 
++	SUSFS_LOGD("input: path='%.*s'\n",
++		   (int)sizeof(info.target_pathname), info.target_pathname);
++
+ 	if (*info.target_pathname == '\0') {
+ 		SUSFS_LOGE("target_pathname cannot be empty\n");
+ 		info.err = -EINVAL;
+@@ -118,6 +151,7 @@ void susfs_add_sus_path_loop(void __user **user_info) {
+ 	new_list = kzalloc(sizeof(struct st_susfs_sus_path_list), GFP_KERNEL);
+ 	if (!new_list) {
+ 		info.err = -ENOMEM;
++		SUSFS_FAIL(info.err, "memory allocation failed");
+ 		goto out_copy_to_user;
+ 	}
+ 	strscpy(new_list->info.target_pathname, info.target_pathname, SUSFS_MAX_LEN_PATHNAME - 1);
+@@ -131,8 +165,10 @@ void susfs_add_sus_path_loop(void __user **user_info) {
+ out_copy_to_user:
+ 	if (copy_to_user(&((struct st_susfs_sus_path __user*)*user_info)->err, &info.err, sizeof(info.err))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_to_user failed");
+ 	}
+ 	SUSFS_LOGI("CMD_SUSFS_ADD_SUS_PATH_LOOP -> ret: %d\n", info.err);
++	SUSFS_DONE(info.err);
+ }
+ 
+ static void susfs_run_sus_path_loop(void) {
+@@ -453,14 +489,19 @@ void susfs_set_sus_path_uid_filter(void __user **user_info) {
+ 	info = kvmalloc(sizeof(*info), GFP_KERNEL | __GFP_ZERO);
+ 	if (!info) {
+ 		err = -ENOMEM;
++		SUSFS_FAIL(err, "memory allocation failed");
+ 		goto out_copy_to_user;
+ 	}
+ 
+ 	if (copy_from_user(info, (struct st_susfs_sus_path_uid_filter __user*)*user_info, sizeof(*info))) {
+ 		err = -EFAULT;
++		SUSFS_FAIL(err, "copy_from_user failed");
+ 		goto out_copy_to_user;
+ 	}
+ 
++	SUSFS_LOGD("input: apps='%.*s'\n",
++		   (int)sizeof(info->app_strings), info->app_strings);
++
+ 	/* the app names string must be null terminated within the buffer */
+ 	if (!memchr(info->app_strings, '\0', sizeof(info->app_strings))) {
+ 		SUSFS_LOGE("the app names string is not null terminated\n");
+@@ -479,6 +520,7 @@ void susfs_set_sus_path_uid_filter(void __user **user_info) {
+ 	new_app_strings = kvmalloc(app_str_len + 1, GFP_KERNEL | __GFP_ZERO);
+ 	if (!new_app_strings) {
+ 		err = -ENOMEM;
++		SUSFS_FAIL(err, "memory allocation failed");
+ 		goto out_copy_to_user;
+ 	}
+ 	memcpy(new_app_strings, info->app_strings, app_str_len + 1);
+@@ -486,6 +528,7 @@ void susfs_set_sus_path_uid_filter(void __user **user_info) {
+ 	new_bitmap = (struct susfs_sus_path_uid_filter_bitmap *)kzalloc(sizeof(*new_bitmap), GFP_KERNEL);
+ 	if (!new_bitmap) {
+ 		err = -ENOMEM;
++		SUSFS_FAIL(err, "memory allocation failed");
+ 		goto out_free_new_app_strings;
+ 	}
+ 
+@@ -504,8 +547,10 @@ void susfs_set_sus_path_uid_filter(void __user **user_info) {
+ 	revert_creds(saved_cred);
+ 	saved_cred = NULL;
+ 
+-	if (err)
++	if (err) {
++		SUSFS_FAIL(err, "parsing app names failed");
+ 		goto out_free_new_bitmap;
++	}
+ 
+ 	/*
+ 	 * Publish the new bitmap and drop the old one. The mutex serializes
+@@ -538,8 +583,10 @@ void susfs_set_sus_path_uid_filter(void __user **user_info) {
+ out_copy_to_user:
+ 	if (copy_to_user(&((struct st_susfs_sus_path_uid_filter __user*)*user_info)->err, &err, sizeof(err))) {
+ 		err = -EFAULT;
++		SUSFS_FAIL(err, "copy_to_user failed");
+ 	}
+ 	SUSFS_LOGI("CMD_SUSFS_SET_SUS_PATH_UID_FILTER -> ret: %d\n", err);
++	SUSFS_DONE(err);
+ 	if (info)
+ 		kvfree(info);
+ }
+@@ -659,8 +706,12 @@ void susfs_set_hide_sus_mnts_for_non_su_procs(void __user **user_info) {
+ 
+ 	if (copy_from_user(&info, (struct st_susfs_hide_sus_mnts_for_non_su_procs __user*)*user_info, sizeof(info))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_from_user failed");
+ 		goto out_copy_to_user;
+ 	}
++
++	SUSFS_LOGD("input: enabled=%d\n",
++		   info.enabled);
+ 	
+ 	if (info.enabled) {
+ 		static_branch_enable(&susfs_is_hide_sus_mnts_for_non_su_procs_enabled);
+@@ -673,8 +724,10 @@ void susfs_set_hide_sus_mnts_for_non_su_procs(void __user **user_info) {
+ out_copy_to_user:
+ 	if (copy_to_user(&((struct st_susfs_hide_sus_mnts_for_non_su_procs __user*)*user_info)->err, &info.err, sizeof(info.err))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_to_user failed");
+ 	}
+ 	SUSFS_LOGI("CMD_SUSFS_HIDE_SUS_MNTS_FOR_NON_SU_PROCS -> ret: %d\n", info.err);
++	SUSFS_DONE(info.err);
+ }
+ #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MOUNT
+ 
+@@ -737,8 +790,10 @@ static int susfs_mark_inode_sus_kstat(char *target_pathname, struct st_susfs_sus
+ 			err = statfs_by_dentry(no_sus_vfsmnt->mnt_root, &new_entry->spoofed_kstatfs);
+ 			dput(no_sus_vfsmnt->mnt_root);
+ 			mntput(no_sus_vfsmnt);
+-			if (err)
++			if (err) {
++				SUSFS_FAIL(err, "statfs failed");
+ 				goto out_path_put_path;
++			}
+ 		}
+ 		set_bit(AS_FLAGS_SUS_KSTAT, &fi->inode.i_mapping->flags);
+ 		SUSFS_LOGI("marked AS_FLAGS_SUS_KSTAT on pathname: '%s', is_fuse: %d, fi->inode.i_sb->s_dev: %u, fi->nodeid: %llu, fi->inode.i_ino: %lu, fi->inode.i_mapping->flags: 0x%lx, spoofed_mnt_id: '%d'\n",
+@@ -756,8 +811,10 @@ static int susfs_mark_inode_sus_kstat(char *target_pathname, struct st_susfs_sus
+ 		err = statfs_by_dentry(no_sus_vfsmnt->mnt_root, &new_entry->spoofed_kstatfs);
+ 		dput(no_sus_vfsmnt->mnt_root);
+ 		mntput(no_sus_vfsmnt);
+-		if (err)
++		if (err) {
++			SUSFS_FAIL(err, "statfs failed");
+ 			goto out_path_put_path;
++		}
+ 	}
+ 	set_bit(AS_FLAGS_SUS_KSTAT, &inode->i_mapping->flags);
+ 	SUSFS_LOGI("marked AS_FLAGS_SUS_KSTAT on pathname: '%s', is_fuse: %d, inode->i_sb->s_dev: %u,  inode->i_ino: %lu, inode->i_mapping->flags: 0x%lx, spoofed_mnt_id: '%d'\n",
+@@ -775,17 +832,23 @@ void susfs_add_sus_kstat(void __user **user_info) {
+ 
+ 	if (copy_from_user(&info, (struct st_susfs_sus_kstat __user*)*user_info, sizeof(info))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_from_user failed");
+ 		goto out_copy_to_user;
+ 	}
+ 
++	SUSFS_LOGD("input: path='%.*s' ino=%lu is_statically=%d\n",
++		   (int)sizeof(info.target_pathname), info.target_pathname, info.target_ino, info.is_statically);
++
+ 	if (*info.target_pathname == '\0') {
+ 		info.err = -EINVAL;
++		SUSFS_FAIL(info.err, "empty input string");
+ 		goto out_copy_to_user;
+ 	}
+ 
+ 	new_entry = kzalloc(sizeof(struct st_susfs_sus_kstat_hlist), GFP_KERNEL);
+ 	if (!new_entry) {
+ 		info.err = -ENOMEM;
++		SUSFS_FAIL(info.err, "memory allocation failed");
+ 		goto out_copy_to_user;
+ 	}
+ 
+@@ -804,6 +867,7 @@ void susfs_add_sus_kstat(void __user **user_info) {
+ 		if (!strcmp(tmp_entry->info.target_pathname, info.target_pathname)) {
+ 			info.err = susfs_mark_inode_sus_kstat(new_entry->info.target_pathname, new_entry, false);
+ 			if (info.err) {
++				SUSFS_FAIL(info.err, "mark inode sus_kstat failed");
+ 				mutex_unlock(&susfs_mutex_lock_sus_kstat);
+ 				kfree(new_entry);
+ 				goto out_copy_to_user;
+@@ -842,6 +906,7 @@ void susfs_add_sus_kstat(void __user **user_info) {
+ 	// if no duplicated, add it to list
+ 	info.err = susfs_mark_inode_sus_kstat(new_entry->info.target_pathname, new_entry, false);
+ 	if (info.err) {
++		SUSFS_FAIL(info.err, "mark inode sus_kstat failed");
+ 		mutex_unlock(&susfs_mutex_lock_sus_kstat);
+ 		kfree(new_entry);
+ 		goto out_copy_to_user;
+@@ -874,7 +939,9 @@ void susfs_add_sus_kstat(void __user **user_info) {
+ out_copy_to_user:
+ 	if (copy_to_user(&((struct st_susfs_sus_kstat __user*)*user_info)->err, &info.err, sizeof(info.err))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_to_user failed");
+ 	}
++	SUSFS_DONE(info.err);
+ 	if (!info.is_statically) {
+ 		SUSFS_LOGI("CMD_SUSFS_ADD_SUS_KSTAT -> ret: %d\n", info.err);
+ 	} else {
+@@ -890,12 +957,17 @@ void susfs_update_sus_kstat(void __user **user_info) {
+ 
+ 	if (copy_from_user(&info, (struct st_susfs_sus_kstat __user*)*user_info, sizeof(info))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_from_user failed");
+ 		goto out_copy_to_user;
+ 	}
+ 
++	SUSFS_LOGD("input: path='%.*s' ino=%lu is_statically=%d\n",
++		   (int)sizeof(info.target_pathname), info.target_pathname, info.target_ino, info.is_statically);
++
+ 	new_entry = kzalloc(sizeof(struct st_susfs_sus_kstat_hlist), GFP_KERNEL);
+ 	if (!new_entry) {
+ 		info.err = -ENOMEM;
++		SUSFS_FAIL(info.err, "memory allocation failed");
+ 		goto out_copy_to_user;
+ 	}
+ 
+@@ -911,6 +983,7 @@ void susfs_update_sus_kstat(void __user **user_info) {
+ 			new_entry->is_fuse = tmp_entry->is_fuse;
+ 			info.err = susfs_mark_inode_sus_kstat(new_entry->info.target_pathname, new_entry, true);
+ 			if (info.err) {
++				SUSFS_FAIL(info.err, "mark inode sus_kstat failed");
+ 				mutex_unlock(&susfs_mutex_lock_sus_kstat);
+ 				kfree(new_entry);
+ 				goto out_copy_to_user;
+@@ -928,12 +1001,15 @@ void susfs_update_sus_kstat(void __user **user_info) {
+ 	}
+ 	mutex_unlock(&susfs_mutex_lock_sus_kstat);
+ 	info.err = -ENOENT;
++	SUSFS_FAIL(info.err, "entry not found, add_sus_kstat it first");
+ 
+ out_copy_to_user:
+ 	if (copy_to_user(&((struct st_susfs_sus_kstat __user*)*user_info)->err, &info.err, sizeof(info.err))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_to_user failed");
+ 	}
+ 	SUSFS_LOGI("CMD_SUSFS_UPDATE_SUS_KSTAT -> ret: %d\n", info.err);
++	SUSFS_DONE(info.err);
+ }
+ 
+ __attribute__((hot)) bool susfs_is_inode_sus_kstat(struct inode *inode, bool *out_is_fuse) {
+@@ -1137,11 +1213,16 @@ void susfs_set_uname(void __user **user_info) {
+ 
+ 	if (copy_from_user(&info, (struct st_susfs_uname __user*)*user_info, sizeof(info))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_from_user failed");
+ 		goto out_copy_to_user;
+ 	}
+ 
++	SUSFS_LOGD("input: release='%.*s' version='%.*s'\n",
++		   (int)sizeof(info.release), info.release, (int)sizeof(info.version), info.version);
++
+ 	if (*info.release == '\0' || *info.version == '\0') {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "empty input string");
+ 		goto out_copy_to_user;
+ 	}
+ 
+@@ -1168,8 +1249,10 @@ void susfs_set_uname(void __user **user_info) {
+ out_copy_to_user:
+ 	if (copy_to_user(&((struct st_susfs_uname __user*)*user_info)->err, &info.err, sizeof(info.err))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_to_user failed");
+ 	}
+ 	SUSFS_LOGI("CMD_SUSFS_SET_UNAME -> ret: %d\n", info.err);
++	SUSFS_DONE(info.err);
+ }
+ 
+ void susfs_spoof_uname(struct new_utsname* tmp) {
+@@ -1190,9 +1273,13 @@ void susfs_enable_log(void __user **user_info) {
+ 
+ 	if (copy_from_user(&info, (struct st_susfs_log __user*)*user_info, sizeof(info))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_from_user failed");
+ 		goto out_copy_to_user;
+ 	}
+ 
++	SUSFS_LOGD("input: enabled=%d\n",
++		   info.enabled);
++
+ 	if (info.enabled) {
+ 		static_branch_enable(&susfs_is_log_enabled);
+ 		pr_info("susfs: enable logging to kernel");
+@@ -1205,8 +1292,10 @@ void susfs_enable_log(void __user **user_info) {
+ out_copy_to_user:
+ 	if (copy_to_user(&((struct st_susfs_log __user*)*user_info)->err, &info.err, sizeof(info.err))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_to_user failed");
+ 	}
+ 	SUSFS_LOGI("CMD_SUSFS_ENABLE_LOG -> ret: %d\n", info.err);
++	SUSFS_DONE(info.err);
+ }
+ #endif // #ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
+ 
+@@ -1222,19 +1311,28 @@ void susfs_set_cmdline_or_bootconfig(void __user **user_info) {
+ 
+ 	if (!info) {
+ 		err = -ENOMEM;
+-		if (copy_to_user(&((struct st_susfs_spoof_cmdline_or_bootconfig __user*)*user_info)->err, &err, sizeof(err)))
++		SUSFS_FAIL(err, "memory allocation failed");
++		if (copy_to_user(&((struct st_susfs_spoof_cmdline_or_bootconfig __user*)*user_info)->err, &err, sizeof(err))) {
+ 			err = -EFAULT;
++			SUSFS_FAIL(err, "copy_to_user failed");
++		}
+ 		SUSFS_LOGI("CMD_SUSFS_SET_CMDLINE_OR_BOOTCONFIG -> ret: %d\n", err);
++		SUSFS_DONE(err);
+ 		return;
+ 	}
+ 
+ 	if (copy_from_user(info, (struct st_susfs_spoof_cmdline_or_bootconfig __user*)*user_info, sizeof(struct st_susfs_spoof_cmdline_or_bootconfig))) {
+ 		info->err = -EFAULT;
++		SUSFS_FAIL(info->err, "copy_from_user failed");
+ 		goto out_copy_to_user;
+ 	}
+ 
++	SUSFS_LOGD("input: len=%zu\n",
++		   strnlen(info->fake_cmdline_or_bootconfig, sizeof(info->fake_cmdline_or_bootconfig)));
++
+ 	if (*info->fake_cmdline_or_bootconfig == '\0') {
+ 		info->err = -EINVAL;
++		SUSFS_FAIL(info->err, "empty input string");
+ 		goto out_copy_to_user;
+ 	}
+ 
+@@ -1242,6 +1340,7 @@ void susfs_set_cmdline_or_bootconfig(void __user **user_info) {
+ 		fake_cmdline_or_bootconfig = (char *)kzalloc(SUSFS_FAKE_CMDLINE_OR_BOOTCONFIG_SIZE, GFP_KERNEL);
+ 		if (!fake_cmdline_or_bootconfig) {
+ 			info->err = -ENOMEM;
++			SUSFS_FAIL(info->err, "memory allocation failed");
+ 			goto out_copy_to_user;
+ 		}
+ 	}
+@@ -1262,8 +1361,10 @@ void susfs_set_cmdline_or_bootconfig(void __user **user_info) {
+ 
+ 	if (copy_to_user(&((struct st_susfs_spoof_cmdline_or_bootconfig __user*)*user_info)->err, &info->err, sizeof(info->err))) {
+ 		info->err = -EFAULT;
++		SUSFS_FAIL(info->err, "copy_to_user failed");
+ 	}
+ 	SUSFS_LOGI("CMD_SUSFS_SET_CMDLINE_OR_BOOTCONFIG -> ret: %d\n", info->err);
++	SUSFS_DONE(info->err);
+ 	if (info) {
+ 		kfree(info);
+ 	}
+@@ -1296,9 +1397,13 @@ void susfs_add_open_redirect(void __user **user_info) {
+ 
+ 	if (copy_from_user(&info, (struct st_susfs_open_redirect __user*)*user_info, sizeof(info))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_from_user failed");
+ 		goto out_copy_to_user;
+ 	}
+ 
++	SUSFS_LOGD("input: target='%.*s' redirected='%.*s' uid_scheme=%d\n",
++		   (int)sizeof(info.target_pathname), info.target_pathname, (int)sizeof(info.redirected_pathname), info.redirected_pathname, info.uid_scheme);
++
+         if (*info.target_pathname == '\0') {
+                 info.err = -EINVAL;
+ 		SUSFS_LOGE("empty target_pathname\n");
+@@ -1347,12 +1452,14 @@ void susfs_add_open_redirect(void __user **user_info) {
+ 	new_entry_target = kzalloc(sizeof(struct st_susfs_open_redirect_hlist), GFP_KERNEL);
+ 	if (!new_entry_target) {
+ 		info.err = -ENOMEM;
++		SUSFS_FAIL(info.err, "memory allocation failed");
+ 		goto out_path_put_target_path;
+ 	}
+ 
+ 	new_entry_redirected = kzalloc(sizeof(struct st_susfs_open_redirect_hlist), GFP_KERNEL);
+ 	if (!new_entry_redirected) {
+ 		info.err = -ENOMEM;
++		SUSFS_FAIL(info.err, "memory allocation failed");
+ 		kfree(new_entry_target);
+ 		goto out_path_put_target_path;
+ 	}
+@@ -1441,8 +1548,10 @@ void susfs_add_open_redirect(void __user **user_info) {
+ out_copy_to_user:
+ 	if (copy_to_user(&((struct st_susfs_open_redirect __user*)*user_info)->err, &info.err, sizeof(info.err))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_to_user failed");
+ 	}
+ 	SUSFS_LOGI("CMD_SUSFS_ADD_OPEN_REDIRECT -> ret: %d\n", info.err);
++	SUSFS_DONE(info.err);
+ }
+ 
+ struct filename *susfs_open_redirect_spoof_do_sys_openat(struct inode *inode) {
+@@ -1576,9 +1685,13 @@ void susfs_add_sus_map(void __user **user_info) {
+ 
+ 	if (copy_from_user(&info, (struct st_susfs_sus_map __user*)*user_info, sizeof(info))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_from_user failed");
+ 		goto out_copy_to_user;
+ 	}
+ 
++	SUSFS_LOGD("input: path='%.*s'\n",
++		   (int)sizeof(info.target_pathname), info.target_pathname);
++
+ 	info.err = kern_path(info.target_pathname, LOOKUP_FOLLOW, &path);
+ 	if (info.err) {
+ 		SUSFS_LOGE("failed opening file '%s'\n", info.target_pathname);
+@@ -1599,8 +1712,10 @@ void susfs_add_sus_map(void __user **user_info) {
+ out_copy_to_user:
+ 	if (copy_to_user(&((struct st_susfs_sus_map __user*)*user_info)->err, &info.err, sizeof(info.err))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_to_user failed");
+ 	}
+ 	SUSFS_LOGI("CMD_SUSFS_ADD_SUS_MAP -> ret: %d\n", info.err);
++	SUSFS_DONE(info.err);
+ }
+ #endif // #ifdef CONFIG_KSU_SUSFS_SUS_MAP
+ 
+@@ -1612,9 +1727,13 @@ void susfs_set_avc_log_spoofing(void __user **user_info) {
+ 
+ 	if (copy_from_user(&info, (struct st_susfs_avc_log_spoofing __user*)*user_info, sizeof(info))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_from_user failed");
+ 		goto out_copy_to_user;
+ 	}
+ 
++	SUSFS_LOGD("input: enabled=%d\n",
++		   info.enabled);
++
+ 	if (info.enabled) {
+ 		static_branch_enable(&susfs_is_avc_log_spoofing_enabled);
+ 		SUSFS_LOGI("enabling susfs_avc_log_spoofing\n");
+@@ -1627,8 +1746,10 @@ void susfs_set_avc_log_spoofing(void __user **user_info) {
+ out_copy_to_user:
+ 	if (copy_to_user(&((struct st_susfs_avc_log_spoofing __user*)*user_info)->err, &info.err, sizeof(info.err))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_to_user failed");
+ 	}
+ 	SUSFS_LOGI("CMD_SUSFS_ENABLE_AVC_LOG_SPOOFING -> ret: %d\n", info.err);
++	SUSFS_DONE(info.err);
+ }
+ 
+ /* get susfs enabled features */
+@@ -1651,11 +1772,13 @@ void susfs_get_enabled_features(void __user **user_info) {
+ 
+ 	if (!info) {
+ 		info->err = -ENOMEM;
++		SUSFS_FAIL(info->err, "memory allocation failed");
+ 		goto out_copy_to_user;
+ 	}
+ 
+ 	if (copy_from_user(info, (struct st_susfs_enabled_features __user*)*user_info, sizeof(struct st_susfs_enabled_features))) {
+ 		info->err = -EFAULT;
++		SUSFS_FAIL(info->err, "copy_from_user failed");
+ 		goto out_copy_to_user;
+ 	}
+ 
+@@ -1711,8 +1834,10 @@ void susfs_get_enabled_features(void __user **user_info) {
+ out_copy_to_user:
+ 	if (copy_to_user((struct st_susfs_enabled_features __user*)*user_info, info, sizeof(struct st_susfs_enabled_features))) {
+ 		info->err = -EFAULT;
++		SUSFS_FAIL(info->err, "copy_to_user failed");
+ 	}
+ 	SUSFS_LOGI("CMD_SUSFS_SHOW_ENABLED_FEATURES -> ret: %d\n", info->err);
++	SUSFS_DONE(info->err);
+ 	if (info) {
+ 		kfree(info);
+ 	}
+@@ -1724,6 +1849,7 @@ void susfs_show_variant(void __user **user_info) {
+ 
+ 	if (copy_from_user(&info, (struct st_susfs_variant __user*)*user_info, sizeof(info))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_from_user failed");
+ 		goto out_copy_to_user;
+ 	}
+ 
+@@ -1732,8 +1858,10 @@ void susfs_show_variant(void __user **user_info) {
+ out_copy_to_user:
+ 	if (copy_to_user((struct st_susfs_variant __user*)*user_info, &info, sizeof(info))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_to_user failed");
+ 	}
+ 	SUSFS_LOGI("CMD_SUSFS_SHOW_VARIANT -> ret: %d\n", info.err);
++	SUSFS_DONE(info.err);
+ }
+ 
+ /* show version */
+@@ -1742,6 +1870,7 @@ void susfs_show_version(void __user **user_info) {
+ 
+ 	if (copy_from_user(&info, (struct st_susfs_version __user*)*user_info, sizeof(info))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_from_user failed");
+ 		goto out_copy_to_user;
+ 	}
+ 
+@@ -1750,8 +1879,10 @@ void susfs_show_version(void __user **user_info) {
+ out_copy_to_user:
+ 	if (copy_to_user((struct st_susfs_version __user*)*user_info, &info, sizeof(info))) {
+ 		info.err = -EFAULT;
++		SUSFS_FAIL(info.err, "copy_to_user failed");
+ 	}
+ 	SUSFS_LOGI("CMD_SUSFS_SHOW_VERSION -> ret: %d\n", info.err);
++	SUSFS_DONE(info.err);
+ }
+ 
+ /* kthread for checking if /sdcard/Android is accessible via fsnoitfy */
+@@ -1971,10 +2102,13 @@ void susfs_init(void) {\
+ #ifdef CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER
+ void susfs_set_priority_uid_filter(void __user **user_info) {
+ 	int err = 0;
++
+ 	if (copy_to_user(&((struct st_susfs_priority_uid_filter __user*)*user_info)->err, &err, sizeof(err))) {
+ 		err = -EFAULT;
++		SUSFS_FAIL(err, "copy_to_user failed");
+ 	}
+ 	SUSFS_LOGI("CMD_SUSFS_SET_PRIORITY_UID_FILTER -> ret: %d\n", err);
++	SUSFS_DONE(err);
+ }
+ 
+ void susfs_parse_priority_app_strings(void) {
+-- 
+2.98.0
+

@@ -1,0 +1,31 @@
+From 824fdb723b43484e7114cf530494fd48555a8f3e Mon Sep 17 00:00:00 2001
+From: RassyMagenta <rassymagenta132@gmail.com>
+Date: Wed, 30 Dec 2026 16:38:49 +0700
+Subject: [PATCH 15/17] petrichor: update
+
+enable CONFIG_SUSFS_DEBUG
+---
+ arch/arm64/configs/petrichor.config | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/arch/arm64/configs/petrichor.config b/arch/arm64/configs/petrichor.config
+index 29cbe5f01565..2371d7f076fb 100644
+--- a/arch/arm64/configs/petrichor.config
++++ b/arch/arm64/configs/petrichor.config
+@@ -43,6 +43,7 @@ CONFIG_KSU_SUSFS_SUS_MOUNT=y
+ CONFIG_KSU_SUSFS_SUS_KSTAT=y
+ CONFIG_KSU_SUSFS_SPOOF_UNAME=y
+ CONFIG_KSU_SUSFS_ENABLE_LOG=y
++CONFIG_SUSFS_DEBUG=y
+ CONFIG_KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS=n
+ CONFIG_KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG=y
+ CONFIG_KSU_SUSFS_OPEN_REDIRECT=y
+@@ -63,3 +64,5 @@ CONFIG_HZ_300=y
+ CONFIG_DEFAULT_CFQ=n
+ CONFIG_DEFAULT_DEADLINE=y
+ 
++#increase log buffer default 17
++CONFIG_LOG_BUF_SHIFT=20
+-- 
+2.98.0
+

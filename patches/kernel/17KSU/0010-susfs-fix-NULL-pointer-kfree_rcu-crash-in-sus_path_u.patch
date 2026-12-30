@@ -1,0 +1,69 @@
+From e06fc5d769684cc01c751cd0db04f4d98cc72ef3 Mon Sep 17 00:00:00 2001
+From: RassyMagenta <rassymagenta132@gmail.com>
+Date: Wed, 30 Dec 2026 03:46:48 +0700
+Subject: [PATCH 10/17] susfs: fix NULL pointer kfree_rcu() crash in
+ sus_path_uid_filter
+
+susfs_set_sus_path_uid_filter() and susfs_sus_path_app_strings_worker()
+unconditionally call kfree_rcu(old_bitmap, rcu) after publishing the
+new bitmap. old_bitmap is read via rcu_dereference_protected() from
+sus_path_uid_filter_bitmap, which is NULL until the filter has been
+set at least once.
+
+struct susfs_sus_path_uid_filter_bitmap has its rcu_head as the first
+member (offset 0), so kfree_rcu(NULL, rcu) resolves to a NULL
+rcu_head pointer. kfree_rcu()/__kfree_rcu() in this kernel does not
+guard against this, so it is handed straight to call_rcu(), which
+crashes:
+
+  Kernel BUG at __call_rcu+0x38/0x3fc
+  Unable to handle kernel NULL pointer dereference at virtual address
+00000000
+  [...] susfs_set_sus_path_uid_filter+0x260/0x374
+  [...] ksu_handle_sys_reboot+0x5a0/0xd28
+
+This reproduces on the very first CMD_SUSFS_SET_SUS_PATH_UID_FILTER
+call, since no bitmap has ever been published yet and old_bitmap is
+NULL.
+
+Guard both call sites with an old_bitmap NULL check before
+synchronize_rcu()/kfree_rcu(), matching how new_bitmap and
+new_app_strings are already freed conditionally elsewhere in this
+file.
+---
+ fs/susfs.c | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/fs/susfs.c b/fs/susfs.c
+index ea3151989085..ed6c2b76a285 100644
+--- a/fs/susfs.c
++++ b/fs/susfs.c
+@@ -502,8 +502,10 @@ void susfs_set_sus_path_uid_filter(void __user **user_info) {
+ 	new_app_strings = NULL;
+ 	susfs_sus_path_uid_filter_set_before = true;
+ 	mutex_unlock(&susfs_mutex_lock_sus_path_uid_filter);
+-	synchronize_rcu();
+-	kfree_rcu(old_bitmap, rcu);
++	if (old_bitmap) {
++		synchronize_rcu();
++		kfree_rcu(old_bitmap, rcu);
++	}
+ 
+ 	SUSFS_LOGI("the sus path uid filter is set\n");
+ 	err = 0;
+@@ -565,8 +567,10 @@ static int susfs_sus_path_app_strings_worker(void *data) {
+ 	rcu_assign_pointer(sus_path_uid_filter_bitmap, new_bitmap);
+ 	new_bitmap = NULL;
+ 	mutex_unlock(&susfs_mutex_lock_sus_path_uid_filter);
+-	synchronize_rcu();
+-	kfree_rcu(old_bitmap, rcu);
++	if (old_bitmap) {
++		synchronize_rcu();
++		kfree_rcu(old_bitmap, rcu);
++	}
+ 
+ 	SUSFS_LOGI("the uids of the sus path uid filter are resolved again\n");
+ 
+-- 
+2.98.0
+
