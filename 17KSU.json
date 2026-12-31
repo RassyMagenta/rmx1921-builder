@@ -1,0 +1,13 @@
+{
+  "kernel": {
+    "name": "RMX1921 17KSU",
+    "version": "17KSU-r55",
+    "link": "https://github.com/RassyMagenta/rmx1921-builder/releases/download/17KSU-55-1/RMX1921-17KSU-20261231-0705.zip",
+    "changelog_url": "https://raw.githubusercontent.com/RassyMagenta/rmx1921-builder/17KSU-ota/17KSU-changelog.txt",
+    "date": "2026-12-31",
+    "sha1": "0094d4fc7f24c47840a00d63bea06540e725f88a"
+  },
+  "support": {
+    "link": "https://github.com/RassyMagenta/rmx1921-builder"
+  }
+}

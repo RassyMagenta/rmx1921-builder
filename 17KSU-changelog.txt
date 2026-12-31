@@ -1,0 +1,50 @@
+RMX1921 17KSU
+
+- Version: 17KSU-r55
+- Date: 2026-12-31
+- Branch: 17KSU
+- Commit: 94e3590d3441
+- File: RMX1921-17KSU-20261231-0705.zip
+
+Changes:
+
+- petrichor: Update
+- drivers: staging: qcacld-3.0: optimize for low signal
+- Petrichor: Update
+- arm64: dts: sdm670-gpu: increase idle timeout and double mempool size
+- fs: Roms
+- kernel: bypass module_layout
+- arch: arm64: configs : Update
+- KernelSU : add Manual Hook
+- KernelSU: add driver
+- power: reset: msm-poweroff: dont go to dump mode
+- power:reset:msm-poweroff: change to recovery if kernel panic
+- power: reset: msm-poweroff: Don't reboot to EDL when kernel panics
+- selinux: Remove audit dependency
+- fs : cmdline : update for rmx1921
+- fs: cmdline: spoof bootloader values
+- ion: system_heap: pass heap device to dma sync for cached pages
+- power: oplus: sdm670R: fix unbalanced enable_irq on boot
+- arch: arm64: configs: merger.config
+- fs: nomount: Add driver nomount
+- arch: arm64: configs: merger.config
+
+Added patches:
+
+- susfs: 2.4.0
+- susfs2
+- Kernelsu: wire up susfs
+- Petrichor: enable susfs
+- Kernelsu: forget
+- KernelSU: wireup susfs
+- kernel & ksu_susfs: Add sus_path_uid_filter feature
+- kernelsu: renew sus_path_uid_filter on packages.list change
+- kernel & KernelSU: Refactor KSU_SUSFS_HIDE_KSU_SUSFS_SYMBOLS (compile-time symbol strip)
+- susfs: fix NULL pointer kfree_rcu() crash in sus_path_uid_filter
+- ksu version check
+- fs: susfs: log silent failure paths in sus_path_uid_filter uid resolve
+- fs: susfs: fix kernel_read() argument order in sus_path_uid_filter
+- kernelsu: susfs: add CONFIG_SUSFS_DEBUG command-entry tracing
+- petrichor: update
+- Kernelsu: susfs: wiring function
+- fs: susfs: some bug fix
