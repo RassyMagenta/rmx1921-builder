@@ -10,8 +10,14 @@ on:
         required: true
         default: "17KSU"
         options:
+          - "14"
+          - "16-bpf"
+          - "16KSU"
+          - "17-bpf"
           - "17KSU"
+          - "NOKSU"
           - "susfs"
+          - "susfs-dev"
       version:
         description: "Versi (opsional)"
         type: string
