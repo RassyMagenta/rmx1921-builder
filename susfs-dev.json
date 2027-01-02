@@ -1,0 +1,13 @@
+{
+  "kernel": {
+    "name": "RMX1921 susfs-dev",
+    "version": "susfs-dev-r67",
+    "link": "https://github.com/RassyMagenta/rmx1921-builder/releases/download/susfs-dev-67-1/RMX1921-susfs-dev-20270102-1653.zip",
+    "changelog_url": "https://raw.githubusercontent.com/RassyMagenta/rmx1921-builder/susfs-dev-ota/susfs-dev-changelog.txt",
+    "date": "2027-01-02",
+    "sha1": "65be7f95d4f0c501e8648fc68f56f936bbc16f5b"
+  },
+  "support": {
+    "link": "https://github.com/RassyMagenta/rmx1921-builder"
+  }
+}

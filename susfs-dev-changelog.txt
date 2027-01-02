@@ -1,0 +1,30 @@
+RMX1921 susfs-dev
+
+- Version: susfs-dev-r67
+- Date: 2027-01-02
+- Branch: susfs-dev
+- Commit: 5cce7f11a7e5
+- File: RMX1921-susfs-dev-20270102-1653.zip
+
+Changes:
+
+- fs: susfs: report CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER in enabled_features
+- testing
+- susfs: close remaining priority_uid_filter detection oracles
+- susfs: fix header, make selinux-hide a Kconfig choice
+- susfs: decouple sus_type/avd_allowed selinux-hide from ksu's own
+- [BACKPORT]: kernel: sus_path: Always make sus paths visible to root allowed apps
+- susfs: port sus_type / avd_allowed selinux-hide backport
+- scripts: Test Builder
+- fs: susfs: declare susfs_hide_priority_uid() in susfs.h
+- Kernelsu: add priority filter
+- add hook priority Filter
+- fs: susfs: add Priority UID Filter
+- fs: susfs: some bug fix
+- Kernelsu: susfs: wiring  function
+- petrichor: update
+- kernelsu: susfs: add CONFIG_SUSFS_DEBUG command-entry tracing
+- fs: susfs: fix kernel_read() argument order in sus_path_uid_filter
+- fs: susfs: log silent failure paths in sus_path_uid_filter uid resolve
+- ksu version check
+- susfs: fix NULL pointer kfree_rcu() crash in sus_path_uid_filter
